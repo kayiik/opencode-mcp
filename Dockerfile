@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM docker.io/library/rust:1.88-slim-bookworm AS build
+FROM docker.io/library/rust:1.89-slim-bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends musl-tools pkg-config \
     && rm -rf /var/lib/apt/lists/* \
     && rustup target add x86_64-unknown-linux-musl
