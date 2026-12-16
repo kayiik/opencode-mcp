@@ -26,5 +26,6 @@ deployment stack; the service holds no upstream connections at idle.
 - Release binary (stripped, thin LTO): 12 MB.
 - Idle RSS of the release binary serving `/mcp` with auth enabled:
   ~9.5 MiB (`VmRSS` after startup and an unauthenticated probe).
-- Container image: distroless-static base plus the static musl binary;
-  exact size is printed by `scripts/image.sh` in CI on every PR.
+- Container image: 15 MB (15,049,970 bytes, measured in CI
+  2026-12-16); `scripts/image.sh` prints it on every PR and probes the
+  running container's healthcheck.
