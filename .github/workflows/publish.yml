@@ -1,4 +1,4 @@
-name: Publish private opencode-mcp image
+name: Publish opencode-mcp image
 on:
   workflow_dispatch:
     inputs:
@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   publish:
-    if: github.ref == 'refs/heads/main' && github.sha == inputs.revision && github.repository == 'kayiik/opencode-mcp' && github.event.repository.private
+    if: github.ref == 'refs/heads/main' && github.sha == inputs.revision && github.repository == 'kayiik/opencode-mcp'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -25,7 +25,7 @@ jobs:
         run: cargo test --locked
       - name: Build and probe the image
         run: bash scripts/image.sh "ghcr.io/kayiik/opencode-mcp:sha-$GITHUB_SHA"
-      - name: Publish immutable tag and verify private package
+      - name: Publish immutable tag and verify package
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -41,7 +41,5 @@ jobs:
           echo "published $digest"
           gh api "users/kayiik/packages/container/opencode-mcp" \
             --jq '{id, name, visibility}'
-          visibility="$(gh api "users/kayiik/packages/container/opencode-mcp" --jq .visibility)"
-          test "$visibility" = "private"
           docker pull "$digest" >/dev/null
           echo "verified pull by digest: $digest"
