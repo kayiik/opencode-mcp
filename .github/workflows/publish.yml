@@ -1,0 +1,47 @@
+name: Publish private opencode-mcp image
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Reviewed full main commit
+        required: true
+        type: string
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: opencode-mcp-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.sha == inputs.revision && github.repository == 'kayiik/opencode-mcp' && github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test
+        run: cargo test --locked
+      - name: Build and probe the image
+        run: bash scripts/image.sh "ghcr.io/kayiik/opencode-mcp:sha-$GITHUB_SHA"
+      - name: Publish immutable tag and verify private package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/kayiik/opencode-mcp:sha-$GITHUB_SHA"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$image" >/dev/null 2>&1; then
+            echo "refusing to overwrite existing immutable tag $image" >&2
+            exit 1
+          fi
+          docker push "$image"
+          digest="$(docker inspect --format='{{index .RepoDigests 0}}' "$image")"
+          echo "published $digest"
+          gh api "users/kayiik/packages/container/opencode-mcp" \
+            --jq '{id, name, visibility}'
+          visibility="$(gh api "users/kayiik/packages/container/opencode-mcp" --jq .visibility)"
+          test "$visibility" = "private"
+          docker pull "$digest" >/dev/null
+          echo "verified pull by digest: $digest"

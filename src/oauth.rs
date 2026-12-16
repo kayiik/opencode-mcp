@@ -1,0 +1,816 @@
+use std::sync::Arc;
+
+use axum::{
+    Json,
+    extract::{Form, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{Html, IntoResponse, Redirect, Response},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::AppState;
+use crate::auth::{SCOPE_ADMIN, SCOPE_USE, issue_downstream_token, validate_issuer_jwt};
+use crate::config::TrustedIssuer;
+use crate::db::{AuthCode, OAuthClient, PendingAuth, RefreshToken};
+use crate::util::{
+    ct_eq, html_escape, now_secs, random_token, redirect_allowed, sha256_b64url, sha256_hex,
+};
+
+fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
+    (
+        status,
+        Json(json!({"error": error, "error_description": description})),
+    )
+        .into_response()
+}
+
+pub async fn protected_resource_metadata(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let cfg = &state.config;
+    let mut authorization_servers: Vec<String> = Vec::new();
+    if cfg.facade_enabled() {
+        authorization_servers.push(cfg.base_url.clone());
+    }
+    for issuer in &cfg.trusted_issuers {
+        authorization_servers.push(issuer.issuer.clone());
+    }
+    if authorization_servers.is_empty()
+        && let Some(up) = &cfg.upstream_issuer
+    {
+        authorization_servers.push(up.clone());
+    }
+    Json(json!({
+        "resource": cfg.resource_url,
+        "authorization_servers": authorization_servers,
+        "scopes_supported": [SCOPE_USE, SCOPE_ADMIN],
+        "bearer_methods_supported": ["header"],
+        "resource_name": "OpenCode MCP",
+    }))
+}
+
+pub async fn authorization_server_metadata(State(state): State<Arc<AppState>>) -> Response {
+    let cfg = &state.config;
+    if !cfg.facade_enabled() {
+        return oauth_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "OAuth facade not enabled",
+        );
+    }
+    Json(json!({
+        "issuer": cfg.base_url,
+        "authorization_endpoint": format!("{}/authorize", cfg.base_url),
+        "token_endpoint": format!("{}/token", cfg.base_url),
+        "registration_endpoint": format!("{}/register", cfg.base_url),
+        "revocation_endpoint": format!("{}/revoke", cfg.base_url),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
+        "scopes_supported": [SCOPE_USE, SCOPE_ADMIN, "openid", "offline_access"],
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterRequest {
+    pub redirect_uris: Vec<String>,
+    #[serde(default)]
+    pub client_name: Option<String>,
+    #[serde(default)]
+    pub grant_types: Option<Vec<String>>,
+    #[serde(default)]
+    pub response_types: Option<Vec<String>>,
+    #[serde(default)]
+    pub token_endpoint_auth_method: Option<String>,
+}
+
+pub async fn register(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RegisterRequest>,
+) -> Response {
+    let cfg = &state.config;
+    if !cfg.facade_enabled() {
+        return oauth_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "OAuth facade not enabled",
+        );
+    }
+    if req.redirect_uris.is_empty() || req.redirect_uris.len() > 10 {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_redirect_uri",
+            "1-10 redirect_uris required",
+        );
+    }
+    for uri in &req.redirect_uris {
+        if !redirect_allowed(uri, &cfg.allowed_client_redirects) {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_redirect_uri",
+                "redirect_uri is not in the allowlist for this server",
+            );
+        }
+    }
+    if let Some(m) = &req.token_endpoint_auth_method
+        && m != "none"
+    {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_metadata",
+            "only public clients (token_endpoint_auth_method=none, PKCE) can register",
+        );
+    }
+    let client_id = format!("ocmcp_{}", random_token(24));
+    let client = OAuthClient {
+        client_id: client_id.clone(),
+        client_name: req.client_name.clone(),
+        redirect_uris: req.redirect_uris.clone(),
+    };
+    if let Err(e) = state.db.insert_client(&client) {
+        tracing::error!("client insert failed: {e}");
+        return oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "registration failed",
+        );
+    }
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "client_id": client_id,
+            "client_name": req.client_name,
+            "redirect_uris": req.redirect_uris,
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+            "client_id_issued_at": now_secs(),
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AuthorizeQuery {
+    pub response_type: Option<String>,
+    pub client_id: Option<String>,
+    pub redirect_uri: Option<String>,
+    pub state: Option<String>,
+    pub scope: Option<String>,
+    pub code_challenge: Option<String>,
+    pub code_challenge_method: Option<String>,
+    pub resource: Option<String>,
+}
+
+pub async fn authorize(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<AuthorizeQuery>,
+) -> Response {
+    let cfg = &state.config;
+    if !cfg.facade_enabled() {
+        return oauth_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "OAuth facade not enabled",
+        );
+    }
+    let _ = state.db.prune_expired();
+    if q.response_type.as_deref() != Some("code") {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_response_type",
+            "only code",
+        );
+    }
+    let Some(client_id) = q.client_id.clone() else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "client_id required",
+        );
+    };
+    let client = match state.db.get_client(&client_id) {
+        Ok(Some(c)) => c,
+        _ => {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_client",
+                "unknown client_id",
+            );
+        }
+    };
+    let Some(redirect_uri) = q.redirect_uri.clone() else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "redirect_uri required",
+        );
+    };
+    if !client.redirect_uris.contains(&redirect_uri) {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_redirect_uri",
+            "redirect_uri not registered for this client",
+        );
+    }
+    let Some(challenge) = q.code_challenge.clone() else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "PKCE code_challenge required",
+        );
+    };
+    if q.code_challenge_method.as_deref().unwrap_or("S256") != "S256" {
+        return oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "only S256 PKCE");
+    }
+    let requested_scopes: Vec<String> = q
+        .scope
+        .clone()
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .collect();
+    let pending = PendingAuth {
+        id: random_token(32),
+        client_id: client_id.clone(),
+        redirect_uri: redirect_uri.clone(),
+        state: q.state.clone(),
+        code_challenge: challenge,
+        requested_scopes: requested_scopes.clone(),
+        csrf: random_token(32),
+        upstream_verifier: None,
+        expires_at: now_secs() + 600,
+    };
+    if state.db.insert_pending(&pending).is_err() {
+        return oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "could not start authorization",
+        );
+    }
+    let client_label = html_escape(client.client_name.as_deref().unwrap_or(&client_id));
+    let scopes_label = html_escape(&if requested_scopes.is_empty() {
+        SCOPE_USE.to_string()
+    } else {
+        requested_scopes.join(" ")
+    });
+    Html(format!(
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Authorize OpenCode MCP</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"></head>
+<body style="font-family:system-ui;max-width:32rem;margin:3rem auto;padding:0 1rem">
+<h1>Authorize access to OpenCode MCP</h1>
+<p><strong>{client_label}</strong> is requesting access with scopes: <code>{scopes_label}</code></p>
+<p>You will be redirected to your identity provider to sign in. The client receives
+a short-lived token for this MCP server only; it never sees your OpenCode server passwords.</p>
+<form method="post" action="/authorize/consent">
+<input type="hidden" name="pending_id" value="{}">
+<input type="hidden" name="csrf" value="{}">
+<button name="decision" value="approve" type="submit">Approve</button>
+<button name="decision" value="deny" type="submit">Deny</button>
+</form></body></html>"#,
+        html_escape(&pending.id),
+        html_escape(&pending.csrf),
+    ))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConsentForm {
+    pub pending_id: String,
+    pub csrf: String,
+    pub decision: String,
+}
+
+async fn upstream_endpoints(state: &AppState) -> anyhow::Result<(String, String)> {
+    let cfg = &state.config;
+    if let (Some(a), Some(t)) = (&cfg.upstream_authorize_url, &cfg.upstream_token_url) {
+        return Ok((a.clone(), t.clone()));
+    }
+    let issuer = cfg.upstream_issuer.as_deref().unwrap_or_default();
+    let doc = state.jwks.discover(issuer).await?;
+    let authorize = cfg
+        .upstream_authorize_url
+        .clone()
+        .or_else(|| {
+            doc.get("authorization_endpoint")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .ok_or_else(|| anyhow::anyhow!("no authorization_endpoint in upstream discovery"))?;
+    let token = cfg
+        .upstream_token_url
+        .clone()
+        .or_else(|| {
+            doc.get("token_endpoint")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .ok_or_else(|| anyhow::anyhow!("no token_endpoint in upstream discovery"))?;
+    Ok((authorize, token))
+}
+
+pub async fn consent(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<ConsentForm>,
+) -> Response {
+    let cfg = &state.config;
+    let pending = match state.db.get_pending(&form.pending_id) {
+        Ok(Some(p)) if p.expires_at > now_secs() => p,
+        _ => {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "authorization request expired",
+            );
+        }
+    };
+    if !ct_eq(&form.csrf, &pending.csrf) {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "csrf check failed",
+        );
+    }
+    if form.decision != "approve" {
+        let _ = state.db.delete_pending(&pending.id);
+        let mut url = pending.redirect_uri.clone();
+        url.push_str(if url.contains('?') { "&" } else { "?" });
+        url.push_str("error=access_denied");
+        if let Some(s) = &pending.state {
+            url.push_str(&format!("&state={}", urlencoding(s)));
+        }
+        return Redirect::to(&url).into_response();
+    }
+    let (authorize_url, _) = match upstream_endpoints(&state).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!("upstream discovery failed: {e}");
+            return oauth_error(
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "identity provider unavailable",
+            );
+        }
+    };
+    let verifier = random_token(48);
+    let challenge = sha256_b64url(&verifier);
+    if state
+        .db
+        .set_pending_verifier(&pending.id, &verifier)
+        .is_err()
+    {
+        return oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "could not continue authorization",
+        );
+    }
+    let params = [
+        ("response_type", "code".to_string()),
+        (
+            "client_id",
+            cfg.upstream_client_id.clone().unwrap_or_default(),
+        ),
+        ("redirect_uri", format!("{}/auth/callback", cfg.base_url)),
+        ("scope", cfg.upstream_scopes.clone()),
+        ("state", pending.id.clone()),
+        ("code_challenge", challenge),
+        ("code_challenge_method", "S256".to_string()),
+    ];
+    let query: Vec<String> = params
+        .iter()
+        .map(|(k, v)| format!("{}={}", k, urlencoding(v)))
+        .collect();
+    let sep = if authorize_url.contains('?') {
+        "&"
+    } else {
+        "?"
+    };
+    Redirect::to(&format!("{authorize_url}{sep}{}", query.join("&"))).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CallbackQuery {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+}
+
+pub async fn callback(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<CallbackQuery>,
+) -> Response {
+    let cfg = &state.config;
+    let Some(pending_id) = q.state.clone() else {
+        return oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "missing state");
+    };
+    let pending = match state.db.get_pending(&pending_id) {
+        Ok(Some(p)) if p.expires_at > now_secs() => p,
+        _ => {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "authorization request expired",
+            );
+        }
+    };
+    let _ = state.db.delete_pending(&pending.id);
+    if q.error.is_some() || q.code.is_none() {
+        return redirect_with_error(&pending, "access_denied");
+    }
+    let code = q.code.unwrap();
+    let verifier = pending.upstream_verifier.clone().unwrap_or_default();
+    let (_, token_url) = match upstream_endpoints(&state).await {
+        Ok(v) => v,
+        Err(_) => {
+            return oauth_error(
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "identity provider unavailable",
+            );
+        }
+    };
+    let resp = state
+        .http
+        .post(&token_url)
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", &format!("{}/auth/callback", cfg.base_url)),
+            (
+                "client_id",
+                cfg.upstream_client_id.as_deref().unwrap_or_default(),
+            ),
+            ("code_verifier", &verifier),
+        ])
+        .send()
+        .await;
+    let token_json: Value = match resp {
+        Ok(r) if r.status().is_success() => match r.json().await {
+            Ok(v) => v,
+            Err(_) => {
+                return oauth_error(
+                    StatusCode::BAD_GATEWAY,
+                    "server_error",
+                    "bad token response",
+                );
+            }
+        },
+        Ok(r) => {
+            tracing::warn!("upstream token exchange failed: HTTP {}", r.status());
+            return redirect_with_error(&pending, "server_error");
+        }
+        Err(e) => {
+            tracing::warn!("upstream token exchange error: {e}");
+            return oauth_error(
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "identity provider unavailable",
+            );
+        }
+    };
+    let Some(access_token) = token_json.get("access_token").and_then(|v| v.as_str()) else {
+        return oauth_error(
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            "no access_token from identity provider",
+        );
+    };
+    // Validate upstream JWT: issuer + audience = dedicated upstream client_id
+    // (Authentik) or resource URL (generic IdPs).
+    let issuer = TrustedIssuer {
+        issuer: cfg.upstream_issuer.clone().unwrap_or_default(),
+        audiences: vec![
+            cfg.upstream_client_id.clone().unwrap_or_default(),
+            cfg.resource_url.clone(),
+        ],
+        jwks_uri: cfg.upstream_jwks_uri.clone(),
+    };
+    let claims = match validate_issuer_jwt(&state.jwks, &issuer, access_token).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("upstream token validation failed: {e}");
+            return redirect_with_error(&pending, "access_denied");
+        }
+    };
+    let granted_all = claims.scopes();
+    let mut granted: Vec<String> = Vec::new();
+    for scope in [SCOPE_USE, SCOPE_ADMIN] {
+        let entitled = granted_all.iter().any(|s| s == scope)
+            || (scope == SCOPE_USE && granted_all.iter().any(|s| s == SCOPE_ADMIN));
+        let requested = pending.requested_scopes.is_empty()
+            || pending.requested_scopes.iter().any(|s| s == scope)
+            || scope == SCOPE_USE;
+        if entitled && requested {
+            granted.push(scope.to_string());
+        }
+    }
+    if granted.is_empty() {
+        return redirect_with_error(&pending, "access_denied");
+    }
+    let downstream_code = random_token(48);
+    let record = AuthCode {
+        client_id: pending.client_id.clone(),
+        redirect_uri: pending.redirect_uri.clone(),
+        code_challenge: pending.code_challenge.clone(),
+        subject: claims.sub.clone(),
+        scopes: granted,
+        expires_at: now_secs() + 300,
+    };
+    if state
+        .db
+        .insert_code(&sha256_hex(&downstream_code), &record)
+        .is_err()
+    {
+        return oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "could not issue code",
+        );
+    }
+    let mut url = pending.redirect_uri.clone();
+    url.push_str(if url.contains('?') { "&" } else { "?" });
+    url.push_str(&format!("code={}", urlencoding(&downstream_code)));
+    if let Some(s) = &pending.state {
+        url.push_str(&format!("&state={}", urlencoding(s)));
+    }
+    Redirect::to(&url).into_response()
+}
+
+fn redirect_with_error(pending: &PendingAuth, error: &str) -> Response {
+    let mut url = pending.redirect_uri.clone();
+    url.push_str(if url.contains('?') { "&" } else { "?" });
+    url.push_str(&format!("error={error}"));
+    if let Some(s) = &pending.state {
+        url.push_str(&format!("&state={}", urlencoding(s)));
+    }
+    Redirect::to(&url).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TokenForm {
+    pub grant_type: String,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub code_verifier: Option<String>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub resource: Option<String>,
+}
+
+fn token_response(
+    state: &AppState,
+    subject: &str,
+    client_id: &str,
+    scopes: &[String],
+    with_refresh: bool,
+) -> Response {
+    let access = match issue_downstream_token(
+        &state.signing_key,
+        &state.config,
+        subject,
+        client_id,
+        scopes,
+    ) {
+        Ok(t) => t,
+        Err(_) => {
+            return oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "token issue failed",
+            );
+        }
+    };
+    let mut body = json!({
+        "access_token": access,
+        "token_type": "Bearer",
+        "expires_in": state.config.access_token_ttl_secs,
+        "scope": scopes.join(" "),
+    });
+    if with_refresh {
+        let refresh = random_token(48);
+        let record = RefreshToken {
+            client_id: client_id.to_string(),
+            subject: subject.to_string(),
+            scopes: scopes.to_vec(),
+            expires_at: now_secs() + state.config.refresh_token_ttl_secs,
+            revoked: false,
+        };
+        if state
+            .db
+            .insert_refresh(&sha256_hex(&refresh), &record)
+            .is_ok()
+        {
+            body["refresh_token"] = json!(refresh);
+        }
+    }
+    Json(body).into_response()
+}
+
+pub async fn token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<TokenForm>,
+) -> Response {
+    let cfg = &state.config;
+    if !cfg.facade_enabled() && form.grant_type != "client_credentials" {
+        return oauth_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "OAuth facade not enabled",
+        );
+    }
+    // client_secret_basic support
+    let mut client_id = form.client_id.clone();
+    let mut client_secret = form.client_secret.clone();
+    if client_id.is_none()
+        && let Some(auth) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        && let Some(b64) = auth.strip_prefix("Basic ")
+    {
+        use base64::Engine;
+        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64)
+            && let Ok(s) = String::from_utf8(decoded)
+            && let Some((id, secret)) = s.split_once(':')
+        {
+            client_id = Some(id.to_string());
+            client_secret = Some(secret.to_string());
+        }
+    }
+    match form.grant_type.as_str() {
+        "authorization_code" => {
+            let (Some(code), Some(verifier)) = (form.code.clone(), form.code_verifier.clone())
+            else {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "code and code_verifier required",
+                );
+            };
+            let record = match state.db.take_code(&sha256_hex(&code)) {
+                Ok(Some(r)) if r.expires_at > now_secs() => r,
+                _ => {
+                    return oauth_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_grant",
+                        "code expired or already used",
+                    );
+                }
+            };
+            if client_id.as_deref() != Some(record.client_id.as_str()) {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "client_id mismatch",
+                );
+            }
+            if form.redirect_uri.as_deref() != Some(record.redirect_uri.as_str()) {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "redirect_uri mismatch",
+                );
+            }
+            if !ct_eq(&sha256_b64url(&verifier), &record.code_challenge) {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "PKCE verification failed",
+                );
+            }
+            token_response(
+                &state,
+                &record.subject,
+                &record.client_id,
+                &record.scopes,
+                true,
+            )
+        }
+        "refresh_token" => {
+            let Some(presented) = form.refresh_token.clone() else {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "refresh_token required",
+                );
+            };
+            let hash = sha256_hex(&presented);
+            let record = match state.db.get_refresh(&hash) {
+                Ok(Some(r)) if !r.revoked && r.expires_at > now_secs() => r,
+                _ => {
+                    return oauth_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_grant",
+                        "refresh token invalid or revoked",
+                    );
+                }
+            };
+            if client_id.as_deref() != Some(record.client_id.as_str()) {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "client_id mismatch",
+                );
+            }
+            // Rotate: revoke presented, issue new pair.
+            let _ = state.db.revoke_refresh(&hash);
+            token_response(
+                &state,
+                &record.subject,
+                &record.client_id,
+                &record.scopes,
+                true,
+            )
+        }
+        "client_credentials" => {
+            let (Some(id), Some(secret)) = (client_id.clone(), client_secret.clone()) else {
+                return oauth_error(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_client",
+                    "client credentials required",
+                );
+            };
+            let hash = sha256_hex(&secret);
+            let machine = state
+                .machine_clients
+                .iter()
+                .find(|m| m.client_id == id && ct_eq(&hash, &m.secret_sha256.to_ascii_lowercase()));
+            let Some(machine) = machine else {
+                return oauth_error(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_client",
+                    "unknown machine client",
+                );
+            };
+            let allowed: Vec<String> = if machine.scopes.is_empty() {
+                vec![SCOPE_USE.into()]
+            } else {
+                machine.scopes.clone()
+            };
+            let requested: Vec<String> = form
+                .scope
+                .clone()
+                .unwrap_or_default()
+                .split_whitespace()
+                .map(|s| s.to_string())
+                .collect();
+            let granted: Vec<String> = if requested.is_empty() {
+                allowed.clone()
+            } else {
+                requested
+                    .iter()
+                    .filter(|s| allowed.contains(s))
+                    .cloned()
+                    .collect()
+            };
+            if granted.is_empty() {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_scope",
+                    "no requested scope is allowed for this client",
+                );
+            }
+            token_response(&state, &format!("machine:{id}"), &id, &granted, false)
+        }
+        other => oauth_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_grant_type",
+            &format!("grant_type {other} not supported"),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RevokeForm {
+    pub token: String,
+}
+
+pub async fn revoke(State(state): State<Arc<AppState>>, Form(form): Form<RevokeForm>) -> Response {
+    let _ = state.db.revoke_refresh(&sha256_hex(&form.token));
+    StatusCode::OK.into_response()
+}
+
+pub fn urlencoding(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Build the image, run it isolated, probe the auth challenge + healthcheck,
+# and report image size and idle memory. Usage: scripts/image.sh [tag]
+set -euo pipefail
+tag="${1:-opencode-mcp:check}"
+docker build -t "$tag" .
+echo "image size: $(docker image inspect "$tag" --format '{{.Size}}' | numfmt --to=iec) ($(docker image inspect "$tag" --format '{{.Size}}') bytes)"
+name="opencode-mcp-check-$$"
+cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+docker run -d --name "$name" --network none --read-only \
+  --tmpfs /tmp:size=16m --cap-drop ALL --security-opt no-new-privileges \
+  -e OPENCODE_MCP_BASE_URL=https://oc-mcp.example.com \
+  -e OPENCODE_MCP_ALLOWED_HOSTS=oc-mcp.example.com \
+  -e OPENCODE_MCP_DATA_DIR=/tmp/data \
+  "$tag" >/dev/null
+for _ in $(seq 1 30); do
+  if docker exec "$name" /usr/local/bin/opencode-mcp healthcheck; then
+    break
+  fi
+  sleep 1
+done
+docker exec "$name" /usr/local/bin/opencode-mcp healthcheck
+docker exec "$name" /usr/local/bin/opencode-mcp check
+echo "idle memory: $(docker stats --no-stream --format '{{.MemUsage}}' "$name")"
