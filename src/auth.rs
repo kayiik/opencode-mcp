@@ -1,0 +1,455 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use jsonwebtoken::{
+    Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::config::{Config, TrustedIssuer};
+use crate::util::{ct_eq, now_secs, sha256_hex};
+
+pub const SCOPE_USE: &str = "opencode.use";
+pub const SCOPE_ADMIN: &str = "opencode.admin";
+pub const ADMIN_TOOLS: &[&str] = &["add_server", "update_server", "remove_server"];
+
+#[derive(Debug, Clone)]
+pub struct AuthContext {
+    pub subject: String,
+    pub client_id: Option<String>,
+    pub scopes: Vec<String>,
+    pub issuer: String,
+}
+
+impl AuthContext {
+    pub fn has(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|s| s == scope)
+            || (scope == SCOPE_USE && self.scopes.iter().any(|s| s == SCOPE_ADMIN))
+    }
+    pub fn dev() -> Self {
+        AuthContext {
+            subject: "dev".into(),
+            client_id: None,
+            scopes: vec![SCOPE_USE.into(), SCOPE_ADMIN.into()],
+            issuer: "dev".into(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Claims {
+    pub iss: String,
+    pub sub: String,
+    #[serde(default)]
+    pub aud: Value,
+    #[serde(default)]
+    pub exp: i64,
+    #[serde(default)]
+    pub iat: i64,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub scp: Option<Value>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub azp: Option<String>,
+    // ID-token markers (Authentik access/ID tokens share aud=client_id)
+    #[serde(default)]
+    pub nonce: Option<Value>,
+    #[serde(default)]
+    pub at_hash: Option<Value>,
+    #[serde(default)]
+    pub c_hash: Option<Value>,
+    // Authentik scope-mapping claims for this service
+    #[serde(default)]
+    pub opencode_use: Option<bool>,
+    #[serde(default)]
+    pub opencode_admin: Option<bool>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+impl Claims {
+    pub fn audiences(&self) -> Vec<String> {
+        match &self.aud {
+            Value::String(s) => vec![s.clone()],
+            Value::Array(a) => a
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+    pub fn scopes(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some(s) = &self.scope {
+            out.extend(s.split_whitespace().map(|x| x.to_string()));
+        }
+        if let Some(Value::Array(a)) = &self.scp {
+            out.extend(a.iter().filter_map(|v| v.as_str().map(|x| x.to_string())));
+        }
+        // When the IdP emits boolean entitlement claims (Authentik scope
+        // mappings), they are authoritative: the scope string alone may
+        // merely echo what was requested.
+        if self.opencode_use.is_some() || self.opencode_admin.is_some() {
+            out.retain(|s| s != SCOPE_USE && s != SCOPE_ADMIN);
+            if self.opencode_use == Some(true) {
+                out.push(SCOPE_USE.into());
+            }
+            if self.opencode_admin == Some(true) {
+                out.push(SCOPE_ADMIN.into());
+                if !out.iter().any(|s| s == SCOPE_USE) {
+                    out.push(SCOPE_USE.into());
+                }
+            }
+        }
+        out
+    }
+    pub fn is_id_token_shape(&self) -> bool {
+        self.nonce.is_some() || self.at_hash.is_some() || self.c_hash.is_some()
+    }
+}
+
+struct JwksEntry {
+    keys: HashMap<String, DecodingKey>,
+    fetched: Instant,
+}
+
+pub struct JwksCache {
+    http: reqwest::Client,
+    cache: Mutex<HashMap<String, JwksEntry>>,
+    discovery: Mutex<HashMap<String, Value>>,
+}
+
+impl JwksCache {
+    pub fn new(http: reqwest::Client) -> Self {
+        JwksCache {
+            http,
+            cache: Mutex::new(HashMap::new()),
+            discovery: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub async fn discover(&self, issuer: &str) -> anyhow::Result<Value> {
+        if let Some(v) = self.discovery.lock().unwrap().get(issuer) {
+            return Ok(v.clone());
+        }
+        let base = issuer.trim_end_matches('/');
+        let urls = [
+            format!("{base}/.well-known/openid-configuration"),
+            // RFC 8414 path insertion
+            {
+                if let Ok(u) = url::Url::parse(issuer) {
+                    let origin = format!("{}://{}", u.scheme(), u.host_str().unwrap_or(""));
+                    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+                    format!(
+                        "{origin}{port}/.well-known/oauth-authorization-server{}",
+                        u.path().trim_end_matches('/')
+                    )
+                } else {
+                    String::new()
+                }
+            },
+        ];
+        let mut last_err = anyhow::anyhow!("discovery failed");
+        for url in urls.iter().filter(|u| !u.is_empty()) {
+            match self
+                .http
+                .get(url)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        self.discovery
+                            .lock()
+                            .unwrap()
+                            .insert(issuer.to_string(), v.clone());
+                        return Ok(v);
+                    }
+                }
+                Ok(resp) => last_err = anyhow::anyhow!("discovery HTTP {}", resp.status()),
+                Err(e) => last_err = e.into(),
+            }
+        }
+        Err(last_err)
+    }
+
+    async fn fetch_jwks(&self, jwks_uri: &str) -> anyhow::Result<HashMap<String, DecodingKey>> {
+        let v: Value = self
+            .http
+            .get(jwks_uri)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let mut keys = HashMap::new();
+        if let Some(arr) = v.get("keys").and_then(|k| k.as_array()) {
+            for k in arr {
+                let kid = k
+                    .get("kid")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let kty = k.get("kty").and_then(|x| x.as_str()).unwrap_or("");
+                let key = match kty {
+                    "RSA" => {
+                        let n = k.get("n").and_then(|x| x.as_str()).unwrap_or("");
+                        let e = k.get("e").and_then(|x| x.as_str()).unwrap_or("");
+                        DecodingKey::from_rsa_components(n, e).ok()
+                    }
+                    "EC" => {
+                        let x = k.get("x").and_then(|v| v.as_str()).unwrap_or("");
+                        let y = k.get("y").and_then(|v| v.as_str()).unwrap_or("");
+                        DecodingKey::from_ec_components(x, y).ok()
+                    }
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    keys.insert(kid, key);
+                }
+            }
+        }
+        if keys.is_empty() {
+            anyhow::bail!(
+                "JWKS at {jwks_uri} contained no usable RSA/EC keys (signing key not configured on provider?)"
+            );
+        }
+        Ok(keys)
+    }
+
+    pub async fn key_for(
+        &self,
+        issuer: &str,
+        jwks_uri: Option<&str>,
+        kid: Option<&str>,
+    ) -> anyhow::Result<DecodingKey> {
+        let uri = match jwks_uri {
+            Some(u) => u.to_string(),
+            None => {
+                let doc = self.discover(issuer).await?;
+                doc.get("jwks_uri")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("no jwks_uri in discovery for {issuer}"))?
+                    .to_string()
+            }
+        };
+        {
+            let cache = self.cache.lock().unwrap();
+            if let Some(entry) = cache.get(&uri)
+                && entry.fetched.elapsed() < Duration::from_secs(3600)
+                && let Some(k) = kid.and_then(|k| entry.keys.get(k)).or_else(|| {
+                    if entry.keys.len() == 1 {
+                        entry.keys.values().next()
+                    } else {
+                        None
+                    }
+                })
+            {
+                return Ok(k.clone());
+            }
+        }
+        // Fetch (also on unknown kid: key rotation).
+        let keys = self.fetch_jwks(&uri).await?;
+        let found = kid
+            .and_then(|k| keys.get(k))
+            .or_else(|| {
+                if keys.len() == 1 {
+                    keys.values().next()
+                } else {
+                    None
+                }
+            })
+            .cloned();
+        self.cache.lock().unwrap().insert(
+            uri,
+            JwksEntry {
+                keys,
+                fetched: Instant::now(),
+            },
+        );
+        found.ok_or_else(|| anyhow::anyhow!("no JWKS key for kid {kid:?}"))
+    }
+}
+
+/// Validate a JWT from a trusted issuer. `audiences` is the allowlist
+/// (resource URL for generic IdPs, dedicated client_id for Authentik).
+pub async fn validate_issuer_jwt(
+    jwks: &JwksCache,
+    issuer: &TrustedIssuer,
+    token: &str,
+) -> anyhow::Result<Claims> {
+    let header = decode_header(token)?;
+    let alg = header.alg;
+    if !matches!(
+        alg,
+        Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::ES256
+            | Algorithm::ES384
+    ) {
+        anyhow::bail!("disallowed alg {alg:?}");
+    }
+    let key = jwks
+        .key_for(
+            &issuer.issuer,
+            issuer.jwks_uri.as_deref(),
+            header.kid.as_deref(),
+        )
+        .await?;
+    let mut validation = Validation::new(alg);
+    validation.set_issuer(&[&issuer.issuer]);
+    validation.validate_aud = false; // checked manually against allowlist
+    validation.leeway = 60;
+    let data = decode::<Claims>(token, &key, &validation)?;
+    let claims = data.claims;
+    if claims.sub.is_empty() {
+        anyhow::bail!("empty sub");
+    }
+    if claims.is_id_token_shape() {
+        anyhow::bail!("ID token presented as access token");
+    }
+    if !issuer.audiences.is_empty() {
+        let auds = claims.audiences();
+        if !auds.iter().any(|a| issuer.audiences.contains(a)) {
+            anyhow::bail!("audience not accepted for this resource");
+        }
+    }
+    Ok(claims)
+}
+
+pub fn issue_downstream_token(
+    signing_key: &[u8],
+    config: &Config,
+    subject: &str,
+    client_id: &str,
+    scopes: &[String],
+) -> anyhow::Result<String> {
+    let now = now_secs();
+    let claims = json!({
+        "iss": config.base_url,
+        "sub": subject,
+        "aud": config.resource_url,
+        "client_id": client_id,
+        "scope": scopes.join(" "),
+        "iat": now,
+        "exp": now + config.access_token_ttl_secs,
+    });
+    let header = Header::new(Algorithm::HS256);
+    Ok(encode(
+        &header,
+        &claims,
+        &EncodingKey::from_secret(signing_key)?,
+    )?)
+}
+
+pub fn validate_downstream_token(
+    signing_key: &[u8],
+    config: &Config,
+    token: &str,
+) -> anyhow::Result<AuthContext> {
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.set_issuer(&[&config.base_url]);
+    validation.set_audience(&[&config.resource_url]);
+    validation.leeway = 60;
+    let data = decode::<Claims>(token, &DecodingKey::from_secret(signing_key)?, &validation)?;
+    let claims = data.claims;
+    if claims.sub.is_empty() {
+        anyhow::bail!("empty sub");
+    }
+    Ok(AuthContext {
+        subject: claims.sub.clone(),
+        client_id: claims.client_id.clone(),
+        scopes: claims.scopes(),
+        issuer: config.base_url.clone(),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StaticKey {
+    pub name: String,
+    pub key_sha256: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MachineClient {
+    pub client_id: String,
+    pub secret_sha256: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+pub fn load_static_keys(path: Option<&Path>) -> Vec<StaticKey> {
+    let Some(path) = path else { return Vec::new() };
+    match std::fs::read_to_string(path) {
+        Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+            tracing::error!("invalid static keys file {}: {e}", path.display());
+            Vec::new()
+        }),
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn load_machine_clients(path: Option<&Path>) -> Vec<MachineClient> {
+    let Some(path) = path else { return Vec::new() };
+    match std::fs::read_to_string(path) {
+        Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+            tracing::error!("invalid machine clients file {}: {e}", path.display());
+            Vec::new()
+        }),
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn check_static_key(keys: &[StaticKey], presented: &str) -> Option<AuthContext> {
+    let hash = sha256_hex(presented);
+    for k in keys {
+        if ct_eq(&hash, &k.key_sha256.to_ascii_lowercase()) {
+            return Some(AuthContext {
+                subject: format!("static:{}", k.name),
+                client_id: Some(k.name.clone()),
+                scopes: if k.scopes.is_empty() {
+                    vec![SCOPE_USE.into()]
+                } else {
+                    k.scopes.clone()
+                },
+                issuer: "static".into(),
+            });
+        }
+    }
+    None
+}
+
+/// Load or create the downstream signing key in the data dir (0600).
+pub fn load_or_create_signing_key(config: &Config) -> anyhow::Result<Vec<u8>> {
+    let path = config
+        .signing_key_file
+        .clone()
+        .unwrap_or_else(|| config.data_dir.join("oauth-signing"));
+    std::fs::create_dir_all(&config.data_dir)?;
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let key = existing.trim();
+        if key.len() >= 43 {
+            return Ok(key.as_bytes().to_vec());
+        }
+        anyhow::bail!("signing key file {} is too short", path.display());
+    }
+    let key = crate::util::random_token(64);
+    std::fs::write(&path, &key)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(key.into_bytes())
+}
