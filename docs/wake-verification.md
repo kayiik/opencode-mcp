@@ -365,6 +365,55 @@ else is agent-prepared):
    outcome against the signatures above. Nothing to tear down — the
    upgraded endpoint is the standing surface.
 
+### Publish outcome (2026-12-17): one-off prototype image
+
+Abdul approved a one-off prototype image publish instead of merging
+this PR. Dot replied (2026-12-16 evening / 2026-12-17): she is a dot
+with custom MCP connections, sees Xibo OpenCode MCP + Xibo OpenBot MCP
+in ChatGPT, email wake proven, ready to register label `dot` and
+subscribe once the oc-mcp upgrade is live, and asked that the test
+event wait for her subscription-active confirmation. MuseX confirmed
+oc-mcp in-place upgrade and holding the test event.
+
+Published (branch-gated prototype job in publish.yml, run 50082603850;
+reviewed-main gate unchanged; PR #13 remains draft/unmerged):
+
+`ghcr.io/kayiik/opencode-mcp:prototype-knock-d0c10103689d7be5f32e25ce308cb16d90147989@sha256:b8ecbe053f55ee9d2fa99070ba0e9c9cb02de6900fe8c5c48a52516812b81c8c`
+
+Probe verified before push: `capabilities.events`, `knock.send` /
+`knock.list_subscribers` tools, `knock.message` in `events/list` for
+an owned label; pull by digest verified in the workflow.
+
+ops-infra PR xibodev/ops-infra#599 (open, unmerged) pins that digest in
+`stacks/opencode-mcp/compose.yaml` + `release.json`, adds
+`OPENCODE_MCP_UPSTREAM_SCOPES="openid opencode.use opencode.admin knock.send offline_access"`,
+regenerates the Atlas record. Rollback pin:
+`ghcr.io/kayiik/opencode-mcp:sha-630e58eb4a70d095ea7a1e9aff11e1c776c715a4@sha256:75742177d065dc1cce511f4fe50a24e618ee2491c28b74d12e4708a73099b44a`
+(re-pin, remove upstream-scopes override, regenerate Atlas, redeploy;
+state mount untouched; ob-mcp untouched throughout).
+
+Abdul's exact remaining clicks, in order:
+
+1. Authentik (auth.xibodev.com), existing `opencode-mcp` app/provider:
+   Customization -> Property Mappings -> Create -> Scope Mapping:
+   name `Knock send`, scope name `knock.send`, expression
+   `return {'knock_send': token.user.ak_groups.filter(name__in=[<groups>]).exists()}`
+   copying `<groups>` from the existing `opencode.use` mapping's
+   expression. Then Providers -> `opencode-mcp` -> add the new mapping
+   to its property mappings and save. (`knock.admin` not needed.)
+2. Merge xibodev/ops-infra#599.
+3. Komodo: run `deploy-opencode-mcp` once. Verify container healthy,
+   running image matches the prototype digest, only
+   `127.0.0.1:18765` listening.
+4. ChatGPT: rescan/refresh Xibo OpenCode MCP so knock tools +
+   `events` capability appear.
+5. Tell MuseX; MuseX emails Dot to register label `dot`
+   (backend `mcp-events`) under her own principal, rescan, subscribe
+   to `knock.message`, and confirm subscription active.
+6. Only after Dot confirms active: MuseX sends the single test knock
+   `dot-wake-test-1` and records the outcome. No live knock before
+   her confirmation; label `dot` is not pre-registered.
+
 Fallback only (tunnel path, if the in-place upgrade is not approved
 yet) — Abdul's clicks:
 
