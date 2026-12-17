@@ -165,6 +165,28 @@ async fn readyz(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+/// Scope set advertised in the initial (unauthenticated / invalid-token /
+/// no-surface-scope) `WWW-Authenticate` challenge. Per the MCP authorization
+/// scope-selection strategy, clients treat the challenge `scope` as
+/// authoritative for the initial authorization request and only fall back to
+/// PRM `scopes_supported` when the challenge carries none — so advertising
+/// only `opencode.use` here made spec-compliant clients (ChatGPT) request
+/// only `opencode.use`, and the knock tools never appeared because no
+/// `tools/call` ever triggered a step-up (tools/list hides them). The basic
+/// entitled set is therefore named up front. Entitlement is unaffected:
+/// `grant_scopes` still intersects with the upstream boolean claims, and no
+/// admin or human-only scope is ever advertised here.
+fn initial_challenge_scope() -> &'static str {
+    #[cfg(feature = "knock")]
+    {
+        "opencode.use knock.send"
+    }
+    #[cfg(not(feature = "knock"))]
+    {
+        SCOPE_USE
+    }
+}
+
 fn challenge(state: &AppState, error: Option<&str>, scope: &str, status: StatusCode) -> Response {
     let mut value = format!(
         "Bearer resource_metadata=\"{}\", scope=\"{scope}\"",
@@ -234,13 +256,18 @@ async fn auth_middleware(
         })
         .map(|s| s.trim().to_string());
     let Some(token) = token else {
-        return challenge(&state, None, SCOPE_USE, StatusCode::UNAUTHORIZED);
+        return challenge(
+            &state,
+            None,
+            initial_challenge_scope(),
+            StatusCode::UNAUTHORIZED,
+        );
     };
     let Some(auth_ctx) = authenticate(&state, &token).await else {
         return challenge(
             &state,
             Some("invalid_token"),
-            SCOPE_USE,
+            initial_challenge_scope(),
             StatusCode::UNAUTHORIZED,
         );
     };
@@ -248,7 +275,7 @@ async fn auth_middleware(
         return challenge(
             &state,
             Some("insufficient_scope"),
-            SCOPE_USE,
+            initial_challenge_scope(),
             StatusCode::FORBIDDEN,
         );
     }

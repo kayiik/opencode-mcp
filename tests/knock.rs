@@ -233,6 +233,36 @@ impl Harness {
     }
 }
 
+#[tokio::test]
+async fn initial_challenge_advertises_knock_send() {
+    // Regression: the initial WWW-Authenticate challenge used to name only
+    // opencode.use. MCP clients treat the challenge scope as authoritative
+    // for the initial authorization request (scope-selection strategy), so
+    // ChatGPT requested only opencode.use and knock tools never appeared.
+    let h = spawn_harness(60).await;
+    let resp = h
+        .client
+        .post(format!("{}/mcp", h.base))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 401);
+    let challenge = resp
+        .headers()
+        .get("www-authenticate")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        challenge.contains("scope=\"opencode.use knock.send\""),
+        "{challenge}"
+    );
+}
+
 fn envelope(to: &str, correlation_id: &str) -> Value {
     json!({
         "to": to,
