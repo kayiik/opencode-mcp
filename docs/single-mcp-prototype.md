@@ -80,16 +80,34 @@ untrusted: a knock wakes the subscriber, it does not command it.
   (TLS SNI/cert verification still use the hostname), so there is no
   DNS-rebinding window between check and connect. Only the loopback
   HTTP allowance may resolve to loopback; HTTPS to loopback is refused.
-- `mcp-events` — ChatGPT MCP Events, wire shapes per OpenAI's docs
+- `mcp-events` — the generic MCP Events surface of this server
+  (Abdul's correction, 2026-12-16: the MCP is to have the MCP Events
+  type thing, not exactly for Dot to subscribe to knock). Wire
+  shapes per OpenAI's docs
   (developers.openai.com/plugins/build/mcp-events, fetched 2026-12-17).
   `initialize` advertises top-level `capabilities.events = {}` (sibling
   of `tools`); `events/list|subscribe|unsubscribe` ride the same
-  authenticated `/mcp` endpoint and require `knock.send`.
+  authenticated `/mcp` endpoint. Event types are registered catalog
+  entries (`event_catalog()` in `src/knock.rs`: name, description,
+  required scope, ownership rule, filter argument, input/payload
+  schemas) sharing one challenge/signing/retry machinery;
+  `knock.message` — filtered by subscriber label, label bound to the
+  authenticated principal, scope `knock.send` — is merely the first
+  and sole v1 entry, and Dot subscribing to it is the first live
+  proof of the surface, not a Dot- or knock-specific mechanism.
+  Candidate future types (design, not built): muse reply /
+  approval-state events, opencode session events, openbot channel
+  events — each a catalog entry plus its producer, reusing the same
+  registry and ownership/scope rules.
   - `events/list` (accepts `cursor`, always one page, `nextCursor: null`)
-    returns `knock.message` with `delivery: ["webhook"]`, an
-    `inputSchema` whose `label` enum is exactly the labels the caller
-    owns, and a `payloadSchema` for the knock envelope. Callers owning
-    no label see no events.
+    returns the catalog filtered per type: a caller sees a type only
+    if it holds that type's required scope and (label-owned types)
+    owns a label to select by. For `knock.message` that is
+    `delivery: ["webhook"]`, an `inputSchema` whose `label` enum is
+    exactly the labels the caller owns, and a `payloadSchema` for the
+    knock envelope. Callers owning no label see no events; callers
+    holding no catalog event scope are refused
+    (`insufficient_scope`), as before the catalog refactor.
   - `events/subscribe` params:
     `{"name":"knock.message","arguments":{"label":"dot"},
     "delivery":{"mode":"webhook","url":"https://…","secret":"whsec_…"},

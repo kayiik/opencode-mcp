@@ -347,10 +347,14 @@ fn knock_err(e: crate::knock::KnockError) -> McpError {
     }
     let code = match e.kind() {
         "invalid_params" | "not_found" => ErrorCode::INVALID_PARAMS,
-        "forbidden" | "rate_limited" => ErrorCode::INVALID_REQUEST,
+        "forbidden" | "rate_limited" | "insufficient_scope" => ErrorCode::INVALID_REQUEST,
         _ => ErrorCode::INTERNAL_ERROR,
     };
-    McpError::new(code, e.to_string(), Some(json!({"kind": e.kind()})))
+    let mut data = json!({"kind": e.kind()});
+    if let Some(scope) = e.required_scope() {
+        data["required_scope"] = json!(scope);
+    }
+    McpError::new(code, e.to_string(), Some(data))
 }
 
 #[cfg(feature = "knock")]
@@ -1758,24 +1762,28 @@ impl ServerHandler for OpenCodeMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CustomResult, McpError> {
         let auth = auth_of(&ctx);
-        require(&auth, SCOPE_KNOCK_SEND)?;
+        // MCP Events is the generic surface: scope is a per-event-type
+        // rule from the catalog (knock.message requires knock.send),
+        // enforced inside the knock service, not a blanket gate here.
+        let has_scope = |scope: &str| auth.has(scope);
         let params = request.params.clone().unwrap_or_else(|| json!({}));
         let admin = auth.has(SCOPE_KNOCK_ADMIN);
         let result = match request.method.as_str() {
-            "events/list" => self
-                .state
-                .knock
-                .events_list(&auth.principal(), admin, &params),
+            "events/list" => {
+                self.state
+                    .knock
+                    .events_list(&auth.principal(), admin, &has_scope, &params)
+            }
             "events/subscribe" => {
                 self.state
                     .knock
-                    .events_subscribe(&auth.principal(), admin, &params)
+                    .events_subscribe(&auth.principal(), admin, &has_scope, &params)
                     .await
             }
             "events/unsubscribe" => {
                 self.state
                     .knock
-                    .events_unsubscribe(&auth.principal(), admin, &params)
+                    .events_unsubscribe(&auth.principal(), admin, &has_scope, &params)
             }
             other => {
                 return Err(McpError::new(

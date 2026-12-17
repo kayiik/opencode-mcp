@@ -13,6 +13,35 @@ the MuseKnock code (`Code-Hex/MuseKnock`), Muse's local gadget docs
 (`~/docs/devices/gadget.md`), and OpenAI's MCP Events docs
 (developers.openai.com/plugins/build/mcp-events).
 
+## Layering: MCP Events is the surface, knock.message is one event type
+
+Abdul's correction, 2026-12-16: our MCP is to have the MCP Events
+type thing — not exactly for Dot to subscribe to knock. Both, in
+layers:
+
+- **MCP Events = the generic capability/surface of this server:**
+  `events/list|subscribe|unsubscribe`, callback challenge, signed
+  Standard Webhooks delivery, retry/rotation machinery. It belongs
+  to the single MCP surface, not to knock and not to Dot.
+- **`knock.message` = merely the first event type** published on
+  that surface, filtered by subscriber label, with its own
+  ownership rule (label bound to the authenticated principal) and
+  required scope (`knock.send`). Event types are registered catalog
+  entries (`event_catalog()` in `src/knock.rs`: name, description,
+  required scope, ownership rule, filter argument, input/payload
+  schemas); `knock.message` is the sole v1 entry.
+- **Dot subscribing to `knock.message` = the first live proof** of
+  the generic surface (eligibility + subscribe + signed delivery),
+  not a Dot-specific or knock-specific subscription mechanism. The
+  email already sent to Dot remains accurate: `knock.message` is
+  the event she subscribes to.
+- **Candidate future event types (design, not built)** publish
+  through the same registry, ownership/scope rules, and
+  challenge/signing/retry machinery: muse reply and
+  approval-state events, opencode session events, openbot channel
+  events. Adding one is a catalog entry plus its producer — no new
+  subscription mechanism.
+
 ## Verified / refuted / still unverified
 
 | Claim | Verdict | Evidence / consequence |
@@ -183,8 +212,11 @@ no longer "unverified".
 ## Dot live test runbook (MCP Events eligibility)
 
 Goal: prove or refute that Dot's ChatGPT surface can register, discover
-and subscribe to `knock.message`, and that a knock actually wakes her.
-This is a live test Abdul runs with Dot; it has not been run.
+and subscribe to `knock.message` — the first event type on this
+server's generic MCP Events surface (see Layering above) — and that a
+knock actually wakes her. This is the first live proof of the surface,
+not a Dot-specific mechanism. It is a live test Abdul runs with Dot;
+it has not been run.
 
 ### Preconditions
 
