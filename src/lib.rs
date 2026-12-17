@@ -89,12 +89,16 @@ impl AppState {
         let muse = muse_chat::MuseService::new(db.clone())?;
         #[cfg(feature = "openbot")]
         let openbot = Arc::new(openbot::OpenBotModule {
-            transport: config
-                .openbot_peer_binary
-                .clone()
-                .map(openbot::NativePeerTransport::new),
+            transport: config.openbot_peer_binary.clone().map(|path| {
+                std::sync::Arc::new(openbot::NativePeerTransport::new(path))
+                    as std::sync::Arc<dyn openbot::HostTransport>
+            }),
             session_credential_ref: config.openbot_session_credential_ref.clone(),
             secrets_dir: config.secrets_dir.clone(),
+            policy: config
+                .openbot_policy_path
+                .as_deref()
+                .and_then(openbot::load_policy),
         });
         let state = Arc::new(AppState {
             jwks: Arc::new(JwksCache::new(http.clone())),

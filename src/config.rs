@@ -43,6 +43,7 @@ pub struct Config {
     // credential_ref, mirroring the Python facade's bridge.native_call.
     pub openbot_peer_binary: Option<PathBuf>,
     pub openbot_session_credential_ref: Option<String>,
+    pub openbot_policy_path: Option<PathBuf>,
 }
 
 fn env(key: &str) -> Option<String> {
@@ -204,6 +205,7 @@ impl Config {
                 .unwrap_or(1000),
             openbot_peer_binary: env("OPENCODE_MCP_OPENBOT_PEER_BINARY").map(PathBuf::from),
             openbot_session_credential_ref: env("OPENCODE_MCP_OPENBOT_SESSION_CREDENTIAL_REF"),
+            openbot_policy_path: env("OPENCODE_MCP_OPENBOT_POLICY_PATH").map(PathBuf::from),
         };
         if cfg.auth_disabled {
             let host = cfg.bind.rsplit(':').nth(1).unwrap_or("");
@@ -270,6 +272,7 @@ impl Default for Config {
             knock_retry_base_ms: 1000,
             openbot_peer_binary: None,
             openbot_session_credential_ref: None,
+            openbot_policy_path: None,
         }
     }
 }
