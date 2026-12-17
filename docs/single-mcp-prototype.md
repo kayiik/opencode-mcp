@@ -2,8 +2,10 @@
 
 Status: **prototype, feature-gated off by default.** Building without
 features produces exactly the previous opencode-only surface. Nothing here
-is deployed; dual-run beside oc-mcp/ob-mcp is the migration path, no flag
-day.
+is deployed. Migration is an **in-place upgrade of an existing MCP**
+(Abdul, 2026-12-16): its Authentik app and subdomain stand, no third
+Authentik app/config and not necessarily a third subdomain; the other
+surface retires after parity. See Migration below.
 
 ```sh
 cargo build --features knock,openbot,muse
@@ -19,8 +21,9 @@ Both existing MCPs are pull-only from the mouthpieces' side: an OpenBot
 agent or OpenCode session that finishes work has no address to wake Muse
 or ChatGPT. The knock module is that missing direction, and the openbot
 module starts merging the Python ob-mcp facade into this Rust binary: one
-binary, one subdomain, one Authentik app, modular crates/features so the
-generic public core stays clean.
+binary on an **existing** subdomain behind an **existing** Authentik app
+(no third config — the only users are Abdul, ChatGPT/Dot, and MuseX),
+modular crates/features so the generic public core stays clean.
 
 ## Design rule: the envelope is the whole protocol
 
@@ -226,13 +229,44 @@ ported — no unpinned host calls.
    (`bridge.login`, state dir 0700/0600 discipline).
 6. Replace Node peer with Rust WebRTC (signaling client, ICE/TURN,
    datachannel, fingerprint pinning) — the big one; alternatively keep
-   driving the Node peer as a sidecar during dual-run.
+   driving the Node peer as a sidecar during the transition.
 7. `opencode.*` tool-name aliases (existing bare names kept for client
    compatibility; aliasing is a deliberate later step).
-8. Authentik app + scopes for the merged surface (`openbot`,
-   `openbot.admin`, `knock.send`, `knock.admin`, `muse.chat`,
-   `approvals.answer` alongside `opencode.*`), deployment stack,
-   dual-run parity checks against live hosts.
+8. Scope mappings for the merged surface added to the **existing**
+   Authentik app (`openbot`, `openbot.admin`, `knock.send`,
+   `knock.admin`, `muse.chat`, `approvals.answer` alongside
+   `opencode.*` — no new app), in-place deployment of the merged
+   build on the existing endpoint, parity checks against live hosts,
+   then retire the other surface.
+
+## Migration: upgrade an existing MCP in place (Abdul, 2026-12-16)
+
+When merge time comes, update an existing MCP **in place** so its
+Authentik app stands. Do **not** create a third Authentik app/config,
+and not necessarily a third subdomain, for the merged surface — the
+only users are Abdul, ChatGPT/Dot, and MuseX, so there is no audience
+that needs a parallel surface kept pristine.
+
+- The merged build deploys onto an existing endpoint (same subdomain,
+  same Authentik app/provider, same client registrations). Streamable
+  MCP clients pick up the new namespaced tools and the `events`
+  capability on rescan; nobody re-registers a connector.
+- New scopes are scope mappings added to that existing Authentik app
+  (e.g. `knock.send` → `knock_send` boolean claim), then requested
+  upstream via `OPENCODE_MCP_UPSTREAM_SCOPES` — config on the standing
+  app, not a new one.
+- Parity is proven against the live hosts on the upgraded endpoint;
+  the other surface (the Python ob-mcp facade) retires after parity.
+  No third config at any point, and no flag day for clients: the
+  endpoint they already use simply grows modules.
+- Same logic for the Dot live test (see wake-verification.md):
+  prefer upgrading the existing ChatGPT-connected MCP endpoint in
+  place, once Abdul approves deploying the merged/prototype build
+  there, over a tunnel + new plugin. Dot already has access to
+  Abdul's ChatGPT MCPs; what remains is events registration — Dot
+  registers label `dot` under her principal and subscribes to
+  `knock.message` after rescan. The tunnel path remains only a
+  disposable fallback.
 
 ## Scopes
 
