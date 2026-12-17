@@ -72,7 +72,6 @@ impl AppState {
         #[cfg(feature = "knock")]
         let knock = knock::KnockService::new(
             db.clone(),
-            http.clone(),
             config.secrets_dir.clone(),
             config.data_dir.join("knock-secrets"),
             knock::KnockSettings {

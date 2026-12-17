@@ -10,12 +10,39 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::AppState;
-use crate::auth::{SCOPE_ADMIN, SCOPE_USE, issue_downstream_token, validate_issuer_jwt};
+use crate::auth::{
+    SCOPE_ADMIN, SCOPE_KNOCK_ADMIN, SCOPE_KNOCK_SEND, SCOPE_OPENBOT, SCOPE_OPENBOT_ADMIN,
+    SCOPE_USE, issue_downstream_token, validate_issuer_jwt,
+};
 use crate::config::TrustedIssuer;
 use crate::db::{AuthCode, OAuthClient, PendingAuth, RefreshToken};
 use crate::util::{
     ct_eq, html_escape, now_secs, random_token, redirect_allowed, sha256_b64url, sha256_hex,
 };
+
+/// Scopes the OAuth facade can grant on this build: opencode always,
+/// knock/openbot only when those modules are compiled in. A scope is
+/// granted only when the upstream token is entitled to it (see callback);
+/// advertising it here never grants it by itself.
+fn facade_scopes() -> Vec<&'static str> {
+    #[allow(unused_mut)]
+    let mut scopes = vec![SCOPE_USE, SCOPE_ADMIN];
+    #[cfg(feature = "knock")]
+    scopes.extend([SCOPE_KNOCK_SEND, SCOPE_KNOCK_ADMIN]);
+    #[cfg(feature = "openbot")]
+    scopes.extend([SCOPE_OPENBOT, SCOPE_OPENBOT_ADMIN]);
+    scopes
+}
+
+/// Module admin scope implying `scope`, if any.
+fn admin_of(scope: &str) -> Option<&'static str> {
+    match scope {
+        SCOPE_USE => Some(SCOPE_ADMIN),
+        SCOPE_KNOCK_SEND => Some(SCOPE_KNOCK_ADMIN),
+        SCOPE_OPENBOT => Some(SCOPE_OPENBOT_ADMIN),
+        _ => None,
+    }
+}
 
 fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
     (
@@ -42,7 +69,7 @@ pub async fn protected_resource_metadata(State(state): State<Arc<AppState>>) -> 
     Json(json!({
         "resource": cfg.resource_url,
         "authorization_servers": authorization_servers,
-        "scopes_supported": [SCOPE_USE, SCOPE_ADMIN],
+        "scopes_supported": facade_scopes(),
         "bearer_methods_supported": ["header"],
         "resource_name": "OpenCode MCP",
     }))
@@ -67,7 +94,7 @@ pub async fn authorization_server_metadata(State(state): State<Arc<AppState>>) -
         "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
-        "scopes_supported": [SCOPE_USE, SCOPE_ADMIN, "openid", "offline_access"],
+        "scopes_supported": facade_scopes().into_iter().chain(["openid", "offline_access"]).collect::<Vec<_>>(),
     }))
     .into_response()
 }
@@ -496,12 +523,16 @@ pub async fn callback(
     };
     let granted_all = claims.scopes();
     let mut granted: Vec<String> = Vec::new();
-    for scope in [SCOPE_USE, SCOPE_ADMIN] {
+    for scope in facade_scopes() {
         let entitled = granted_all.iter().any(|s| s == scope)
-            || (scope == SCOPE_USE && granted_all.iter().any(|s| s == SCOPE_ADMIN));
+            || admin_of(scope).is_some_and(|admin| granted_all.iter().any(|s| s == admin));
+        // Requesting a module admin implies its use scope; requesting
+        // only knock.send must not also grant opencode.use. No scope
+        // requested at all = every entitled scope (previous behaviour).
         let requested = pending.requested_scopes.is_empty()
             || pending.requested_scopes.iter().any(|s| s == scope)
-            || scope == SCOPE_USE;
+            || admin_of(scope)
+                .is_some_and(|admin| pending.requested_scopes.iter().any(|s| s == admin));
         if entitled && requested {
             granted.push(scope.to_string());
         }

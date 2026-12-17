@@ -23,6 +23,8 @@ const SENDER: &str = "sender-key-0123456789abcde"; // knock.send (agent token)
 const UNSCOPED: &str = "unscoped-key-0123456789ab"; // opencode.use only
 const OPENBOT: &str = "openbot-key-0123456789abc"; // openbot only
 const WHSEC: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+const WHSEC2: &str = "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYX";
+const WHSEC3: &str = "whsec_GBkaGxwdHh8gISIjJCUmJygpKissLS4v";
 
 // ---------------- mock callback ----------------
 #[derive(Default)]
@@ -44,7 +46,7 @@ async fn spawn_callback(state: Arc<Mutex<Callback>>) -> String {
                      Json(body): Json<Value>| async move {
                         let mut s = s.lock().unwrap();
                         s.hits.push((h, body.clone()));
-                        if body.get("type").and_then(|v| v.as_str()) == Some("events.challenge") {
+                        if body.get("type").and_then(|v| v.as_str()) == Some("verification") {
                             let challenge = if s.bad_challenge_echo {
                                 "wrong".to_string()
                             } else {
@@ -80,9 +82,59 @@ fn message_hits(cb: &Arc<Mutex<Callback>>) -> Vec<(HeaderMap, Value)> {
         .unwrap()
         .hits
         .iter()
-        .filter(|(_, b)| b.get("type").and_then(|v| v.as_str()) == Some("knock.message"))
+        .filter(|(_, b)| {
+            // Generic webhook body has type=knock.message; MCP Events
+            // delivery body has name=knock.message.
+            b.get("type").and_then(|v| v.as_str()) == Some("knock.message")
+                || b.get("name").and_then(|v| v.as_str()) == Some("knock.message")
+        })
         .cloned()
         .collect()
+}
+
+fn challenge_hits(cb: &Arc<Mutex<Callback>>) -> Vec<(HeaderMap, Value)> {
+    cb.lock()
+        .unwrap()
+        .hits
+        .iter()
+        .filter(|(_, b)| b.get("type").and_then(|v| v.as_str()) == Some("verification"))
+        .cloned()
+        .collect()
+}
+
+fn subscribe_params(hook: &str, secret: &str) -> Value {
+    json!({"name": "knock.message", "arguments": {"label": "dot"},
+           "delivery": {"mode": "webhook", "url": hook, "secret": secret},
+           "cursor": null})
+}
+
+fn unsubscribe_params(hook: &str) -> Value {
+    json!({"name": "knock.message", "arguments": {"label": "dot"},
+           "delivery": {"mode": "webhook", "url": hook}})
+}
+
+fn verify_signature(headers: &HeaderMap, body: &Value, secret: &str) -> bool {
+    let id = headers.get("webhook-id").unwrap().to_str().unwrap();
+    let ts: i64 = headers
+        .get("webhook-timestamp")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let expected = opencode_mcp::knock::sign(
+        &opencode_mcp::knock::decode_whsec_secret(secret).unwrap(),
+        id,
+        ts,
+        &serde_json::to_vec(body).unwrap(),
+    );
+    headers
+        .get("webhook-signature")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split_whitespace()
+        .any(|sig| sig == expected)
 }
 
 // ---------------- harness ----------------
@@ -318,7 +370,8 @@ async fn mcp_events_subscribe_challenge_deliver_and_410() {
     let cb = Arc::new(Mutex::new(Callback::default()));
     let hook = spawn_callback(cb.clone()).await;
 
-    // initialize advertises the events capability.
+    // initialize advertises top-level capabilities.events = {} (sibling of
+    // tools, not under experimental).
     let (_, v) = h
         .rpc(
             ALICE,
@@ -327,11 +380,40 @@ async fn mcp_events_subscribe_challenge_deliver_and_410() {
                    "clientInfo": {"name": "test", "version": "0"}}),
         )
         .await;
-    assert!(
-        v.pointer("/result/capabilities/experimental/events")
-            .is_some(),
+    assert_eq!(
+        v.pointer("/result/capabilities/events"),
+        Some(&json!({})),
         "{v}"
     );
+    assert!(v.pointer("/result/capabilities/tools").is_some(), "{v}");
+    assert!(
+        v.pointer("/result/capabilities/experimental/events")
+            .is_none(),
+        "{v}"
+    );
+
+    // PRM advertises knock scopes so OAuth clients can request them.
+    let prm: Value = h
+        .client
+        .get(format!(
+            "{}/.well-known/oauth-protected-resource/mcp",
+            h.base
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let scopes = prm["scopes_supported"].as_array().unwrap();
+    for scope in [
+        "opencode.use",
+        "opencode.admin",
+        "knock.send",
+        "knock.admin",
+    ] {
+        assert!(scopes.iter().any(|s| s == scope), "{prm}");
+    }
 
     let (_, v) = h
         .tool(
@@ -343,34 +425,76 @@ async fn mcp_events_subscribe_challenge_deliver_and_410() {
     assert_eq!(structured(&v)["label"], "dot", "{v}");
 
     // Bob can neither discover nor subscribe to Alice's label.
-    let (_, v) = h.rpc(BOB, "events/list", json!({})).await;
+    let (_, v) = h.rpc(BOB, "events/list", json!({"cursor": null})).await;
     assert_eq!(v["result"]["events"].as_array().unwrap().len(), 0, "{v}");
     let (_, v) = h
-        .rpc(
-            BOB,
-            "events/subscribe",
-            json!({"event": "knock.message", "filters": {"label": "dot"},
-                   "callback_url": hook, "signing_secret": WHSEC}),
-        )
+        .rpc(BOB, "events/subscribe", subscribe_params(&hook, WHSEC))
         .await;
     assert!(v.get("error").is_some(), "{v}");
 
-    // Alice discovers and subscribes; challenge is verified by the mock.
-    let (_, v) = h.rpc(ALICE, "events/list", json!({})).await;
-    assert_eq!(v["result"]["events"][0]["name"], "knock.message", "{v}");
+    // Alice discovers knock.message with the verified events/list shape.
+    let (_, v) = h.rpc(ALICE, "events/list", json!({"cursor": null})).await;
+    let event = &v["result"]["events"][0];
+    assert_eq!(event["name"], "knock.message", "{v}");
+    assert_eq!(event["delivery"], json!(["webhook"]), "{v}");
+    assert_eq!(
+        event["inputSchema"]["properties"]["label"]["enum"],
+        json!(["dot"]),
+        "{v}"
+    );
+    assert_eq!(event["inputSchema"]["required"], json!(["label"]), "{v}");
+    assert_eq!(event["inputSchema"]["additionalProperties"], false, "{v}");
+    assert_eq!(
+        event["payloadSchema"]["properties"]["message"]["type"], "string",
+        "{v}"
+    );
+    assert_eq!(v["result"]["nextCursor"], Value::Null, "{v}");
+
+    // Strict secret validation and SSRF refusal, before any challenge.
+    for bad_secret in ["raw-secret-value", "whsec_!!!not-base64!!!", "whsec_aGk="] {
+        let (_, v) = h
+            .rpc(
+                ALICE,
+                "events/subscribe",
+                subscribe_params(&hook, bad_secret),
+            )
+            .await;
+        assert!(v.get("error").is_some(), "{bad_secret}: {v}");
+    }
+    for bad_url in [
+        "https://127.0.0.1/hook",
+        "https://10.0.0.5/hook",
+        "https://192.168.1.1/hook",
+        "https://[::1]/hook",
+        "https://localhost/hook",
+        "http://example.com/hook",
+    ] {
+        let (_, v) = h
+            .rpc(ALICE, "events/subscribe", subscribe_params(bad_url, WHSEC))
+            .await;
+        assert!(v.get("error").is_some(), "{bad_url}: {v}");
+    }
+    assert_eq!(challenge_hits(&cb).len(), 0);
+
+    // Alice subscribes; challenge is verified by the mock.
     let (_, v) = h
-        .rpc(
-            ALICE,
-            "events/subscribe",
-            json!({"event": "knock.message", "filters": {"label": "dot"},
-                   "callback_url": hook, "signing_secret": WHSEC}),
-        )
+        .rpc(ALICE, "events/subscribe", subscribe_params(&hook, WHSEC))
         .await;
-    let sub_id = v["result"]["subscription_id"]
+    let sub_id = v["result"]["id"]
         .as_str()
         .unwrap_or_else(|| panic!("no subscription in {v}"))
         .to_string();
-    assert!(v["result"]["refresh_before"].as_i64().unwrap() > 0);
+    let refresh = v["result"]["refreshBefore"].as_str().unwrap();
+    assert!(refresh.ends_with('Z') && refresh.contains('T'), "{v}");
+    assert_eq!(v["result"]["cursor"], Value::Null, "{v}");
+    assert_eq!(v["result"]["truncated"], false, "{v}");
+    let challenges = challenge_hits(&cb);
+    assert_eq!(challenges.len(), 1);
+    assert_eq!(
+        challenges[0].0.get("x-mcp-subscription-id").unwrap(),
+        sub_id.as_str()
+    );
+    assert!(verify_signature(&challenges[0].0, &challenges[0].1, WHSEC));
     // Secret value is not in the DB file.
     let db_bytes = std::fs::read(h.dir.join("data/opencode-mcp.sqlite")).unwrap();
     assert!(
@@ -378,45 +502,101 @@ async fn mcp_events_subscribe_challenge_deliver_and_410() {
         "signing secret leaked into sqlite"
     );
 
-    // Knock to dot arrives as a signed knock.message event.
+    // Idempotent re-subscribe: same deterministic ID, cached verification
+    // (no second challenge).
+    let (_, v) = h
+        .rpc(ALICE, "events/subscribe", subscribe_params(&hook, WHSEC))
+        .await;
+    assert_eq!(v["result"]["id"], sub_id, "{v}");
+    assert_eq!(challenge_hits(&cb).len(), 1);
+
+    // Secret rotation: same ID, re-verifies with the new secret.
+    let (_, v) = h
+        .rpc(ALICE, "events/subscribe", subscribe_params(&hook, WHSEC2))
+        .await;
+    assert_eq!(v["result"]["id"], sub_id, "{v}");
+    let challenges = challenge_hits(&cb);
+    assert_eq!(challenges.len(), 2);
+    assert!(verify_signature(&challenges[1].0, &challenges[1].1, WHSEC2));
+
+    // ttlMs: null = no expiry (refreshBefore null); provided = bounded grant.
+    let mut params = subscribe_params(&hook, WHSEC2);
+    params["ttlMs"] = Value::Null;
+    let (_, v) = h.rpc(ALICE, "events/subscribe", params).await;
+    assert_eq!(v["result"]["id"], sub_id, "{v}");
+    assert_eq!(v["result"]["refreshBefore"], Value::Null, "{v}");
+    let mut params = subscribe_params(&hook, WHSEC2);
+    params["ttlMs"] = json!(3_600_000);
+    let (_, v) = h.rpc(ALICE, "events/subscribe", params).await;
+    assert!(v["result"]["refreshBefore"].as_str().is_some(), "{v}");
+
+    // Knock to dot arrives as a signed MCP Events delivery, dual-signed
+    // during the rotation window (new + previous secret both verify).
     let (status, v) = h.knock_post(Some(SENDER), envelope("dot", "e1")).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(v["status"], "delivered");
     let hits = message_hits(&cb);
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].1["type"], "knock.message");
-    assert_eq!(hits[0].1["data"]["to"], "dot");
-    assert!(hits[0].0.get("webhook-signature").is_some());
+    let (headers, body) = &hits[0];
+    assert_eq!(body["name"], "knock.message");
+    assert_eq!(body["data"]["to"], "dot");
+    assert_eq!(body["cursor"], Value::Null);
+    assert!(body["timestamp"].as_str().unwrap().ends_with('Z'), "{body}");
+    assert_eq!(
+        headers.get("webhook-id").unwrap().to_str().unwrap(),
+        body["eventId"].as_str().unwrap()
+    );
+    assert_eq!(
+        headers.get("x-mcp-subscription-id").unwrap(),
+        sub_id.as_str()
+    );
+    assert!(verify_signature(headers, body, WHSEC2));
+    assert!(verify_signature(headers, body, WHSEC));
 
-    // 410 on delivery: no retry, subscription removed, next knock fails.
-    cb.lock().unwrap().message_statuses = vec![410];
-    let before = message_hits(&cb).len();
+    // Bob cannot unsubscribe Alice's subscription; Alice can, idempotently.
+    let (_, v) = h
+        .rpc(BOB, "events/unsubscribe", unsubscribe_params(&hook))
+        .await;
+    assert!(v.get("error").is_some(), "{v}");
+    let (_, v) = h
+        .rpc(ALICE, "events/unsubscribe", unsubscribe_params(&hook))
+        .await;
+    assert_eq!(v["result"], json!({}), "{v}");
+    let (_, v) = h
+        .rpc(ALICE, "events/unsubscribe", unsubscribe_params(&hook))
+        .await;
+    assert_eq!(v["result"], json!({}), "absent unsubscribe is success: {v}");
     let (_, v) = h.knock_post(Some(SENDER), envelope("dot", "e2")).await;
-    assert_eq!(v["status"], "failed", "{v}");
-    assert_eq!(message_hits(&cb).len(), before + 1, "410 must not retry");
-    let (_, v) = h.knock_post(Some(SENDER), envelope("dot", "e3")).await;
     assert_eq!(v["status"], "failed", "{v}");
     assert!(v["detail"].as_str().unwrap().contains("no active"), "{v}");
 
-    // Unsubscribe of a gone subscription errors; bad challenge echo rejected.
+    // Re-subscribe, then 410 on delivery: no retry, subscription removed,
+    // next knock fails, unsubscribe of the gone subscription still {}.
     let (_, v) = h
-        .rpc(
-            ALICE,
-            "events/unsubscribe",
-            json!({"subscription_id": sub_id}),
-        )
+        .rpc(ALICE, "events/subscribe", subscribe_params(&hook, WHSEC2))
         .await;
-    assert!(v.get("error").is_some(), "{v}");
+    assert_eq!(v["result"]["id"], sub_id, "{v}");
+    cb.lock().unwrap().message_statuses = vec![410];
+    let before = message_hits(&cb).len();
+    let (_, v) = h.knock_post(Some(SENDER), envelope("dot", "e3")).await;
+    assert_eq!(v["status"], "failed", "{v}");
+    assert_eq!(message_hits(&cb).len(), before + 1, "410 must not retry");
+    let (_, v) = h.knock_post(Some(SENDER), envelope("dot", "e4")).await;
+    assert_eq!(v["status"], "failed", "{v}");
+    assert!(v["detail"].as_str().unwrap().contains("no active"), "{v}");
+    let (_, v) = h
+        .rpc(ALICE, "events/unsubscribe", unsubscribe_params(&hook))
+        .await;
+    assert_eq!(v["result"], json!({}), "{v}");
+
+    // Bad challenge echo: JSON-RPC -32015 with categorized data.reason.
+    // (Fresh secret so the verification cache cannot skip the challenge.)
     cb.lock().unwrap().bad_challenge_echo = true;
     let (_, v) = h
-        .rpc(
-            ALICE,
-            "events/subscribe",
-            json!({"event": "knock.message", "filters": {"label": "dot"},
-                   "callback_url": hook, "signing_secret": WHSEC}),
-        )
+        .rpc(ALICE, "events/subscribe", subscribe_params(&hook, WHSEC3))
         .await;
-    assert!(v.get("error").is_some(), "{v}");
+    assert_eq!(v["error"]["code"], -32015, "{v}");
+    assert_eq!(v["error"]["data"]["reason"], "challenge_failed", "{v}");
 }
 
 #[tokio::test]

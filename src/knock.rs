@@ -11,10 +11,11 @@
 //! - `webhook`: generic signed webhook (Standard Webhooks headers), secret
 //!   read from a `credential_ref` file in the secrets dir.
 //! - `mcp-events`: ChatGPT MCP Events — `events/list|subscribe|unsubscribe`
-//!   on the MCP endpoint, `knock.message` filtered by subscriber label,
-//!   callback challenge verification, signed delivery. Implemented against
-//!   the mechanics verified from OpenAI's docs 2026-12-16; whether a given
-//!   ChatGPT surface is eligible is NOT proven by this module.
+//!   on the MCP endpoint, `knock.message` selected by the `label` argument,
+//!   callback challenge verification, signed delivery. Wire shapes follow
+//!   OpenAI's MCP Events docs (developers.openai.com/plugins/build/mcp-events,
+//!   fetched 2026-12-17); whether a given ChatGPT surface is eligible is
+//!   NOT proven by this module.
 //! - `muse-gadget-stub`: clearly-labelled stub. Muse's own local docs
 //!   (`~/docs/devices/gadget.md`) describe gadgets as devices Muse invokes
 //!   commands on; they document no inbound wake credential a self-hosted
@@ -23,6 +24,7 @@
 //!   SDK/docs, delivery to this backend fails loudly instead of pretending.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,11 +34,11 @@ use hmac::{Hmac, Mac};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 use crate::db::Db;
 use crate::opencode::validate_credential_ref;
-use crate::util::{ct_eq, now_secs, random_token, sha256_hex};
+use crate::util::{ct_eq, hex, iso8601_utc, now_secs, random_token, sha256_hex};
 
 pub const BACKEND_WEBHOOK: &str = "webhook";
 pub const BACKEND_MCP_EVENTS: &str = "mcp-events";
@@ -46,6 +48,19 @@ pub const EVENT_KNOCK_MESSAGE: &str = "knock.message";
 /// at most 256 KiB.
 pub const MAX_EVENT_BYTES: usize = 256 * 1024;
 pub const MAX_MESSAGE_BYTES: usize = 32 * 1024;
+/// MCP Events subscription TTL: default when `ttlMs` is omitted, floor and
+/// cap when it is provided (`ttlMs: null` means no expiry).
+pub const DEFAULT_SUBSCRIPTION_TTL_SECS: i64 = 7 * 24 * 3600;
+pub const MIN_SUBSCRIPTION_TTL_SECS: i64 = 60;
+pub const MAX_SUBSCRIPTION_TTL_SECS: i64 = 30 * 24 * 3600;
+/// How long a successful callback challenge is cached per
+/// principal+URL+secret before a re-subscribe must re-verify.
+pub const VERIFICATION_CACHE_SECS: u64 = 600;
+const VERIFICATION_CACHE_MAX: usize = 1024;
+/// After an idempotent re-subscribe replaces the signing secret, deliveries
+/// are dual-signed (new + previous) for this long so receivers that have
+/// not yet picked up the new secret still verify.
+pub const SECRET_ROTATION_WINDOW_SECS: i64 = 3600;
 
 #[derive(Debug)]
 pub enum KnockError {
@@ -54,6 +69,12 @@ pub enum KnockError {
     NotFound(String),
     RateLimited,
     Delivery(String),
+    /// MCP Events callback verification failed; JSON-RPC -32015 with
+    /// `data.reason` = `reason` (challenge_failed | timeout | unreachable).
+    Challenge {
+        reason: String,
+        message: String,
+    },
 }
 
 impl std::fmt::Display for KnockError {
@@ -64,6 +85,9 @@ impl std::fmt::Display for KnockError {
             KnockError::NotFound(m) => write!(f, "not found: {m}"),
             KnockError::RateLimited => write!(f, "rate limited"),
             KnockError::Delivery(m) => write!(f, "delivery failed: {m}"),
+            KnockError::Challenge { message, .. } => {
+                write!(f, "callback verification failed: {message}")
+            }
         }
     }
 }
@@ -77,6 +101,14 @@ impl KnockError {
             KnockError::NotFound(_) => "not_found",
             KnockError::RateLimited => "rate_limited",
             KnockError::Delivery(_) => "delivery_failed",
+            KnockError::Challenge { .. } => "challenge_failed",
+        }
+    }
+    /// Categorized `data.reason` for the -32015 challenge error.
+    pub fn challenge_reason(&self) -> Option<&str> {
+        match self {
+            KnockError::Challenge { reason, .. } => Some(reason),
+            _ => None,
         }
     }
     pub fn status(&self) -> u16 {
@@ -86,6 +118,7 @@ impl KnockError {
             KnockError::NotFound(_) => 404,
             KnockError::RateLimited => 429,
             KnockError::Delivery(_) => 502,
+            KnockError::Challenge { .. } => 502,
         }
     }
 }
@@ -213,13 +246,16 @@ impl Default for KnockSettings {
 
 pub struct KnockService {
     db: Arc<Db>,
-    http: reqwest::Client,
     secrets_dir: Option<PathBuf>,
     /// Where MCP Events signing secrets live as 0600 files; the DB holds
     /// only the credential_ref (file name), never the secret value.
     secret_store_dir: PathBuf,
     settings: KnockSettings,
     rate: Mutex<HashMap<String, VecDeque<Instant>>>,
+    /// Successful callback challenges, keyed by principal|URL|secret-hash,
+    /// expiring after VERIFICATION_CACHE_SECS. In-memory only: a restart
+    /// simply re-verifies on the next subscribe.
+    verified_callbacks: Mutex<HashMap<String, Instant>>,
 }
 
 #[allow(dead_code)]
@@ -229,11 +265,16 @@ struct EventsSubscription {
     owner_principal: String,
     callback_url: String,
     credential_ref: String,
-    expires_at: i64,
+    prev_credential_ref: Option<String>,
+    prev_secret_expires_at: Option<i64>,
+    /// None = no expiry (subscribed with `ttlMs: null`).
+    expires_at: Option<i64>,
 }
 
-/// Decode a signing secret: `whsec_<base64>` (Standard Webhooks / MCP
-/// Events) or a raw string. Returns the key bytes.
+/// Decode a generic-webhook signing secret from a credential_ref file:
+/// `whsec_<base64>` (Standard Webhooks) or a raw string. Returns key bytes.
+/// MCP Events secrets must NOT use this lenient path — see
+/// [`decode_whsec_secret`].
 pub fn decode_secret(raw: &str) -> Vec<u8> {
     let raw = raw.trim();
     if let Some(b64) = raw.strip_prefix("whsec_")
@@ -242,6 +283,26 @@ pub fn decode_secret(raw: &str) -> Vec<u8> {
         return bytes;
     }
     raw.as_bytes().to_vec()
+}
+
+/// Strict MCP Events signing-secret validation: exactly
+/// `whsec_<standard base64>` decoding to 24–64 bytes, canonical encoding
+/// (re-encoding must round-trip, so bad padding/pad bits are rejected).
+/// No raw-bytes fallback.
+pub fn decode_whsec_secret(raw: &str) -> KResult<Vec<u8>> {
+    let Some(b64) = raw.strip_prefix("whsec_") else {
+        return invalid("delivery.secret must be whsec_<base64 of 24-64 bytes>");
+    };
+    let bytes = B64
+        .decode(b64)
+        .map_err(|_| KnockError::Invalid("delivery.secret is not valid base64".into()))?;
+    if B64.encode(&bytes) != b64 {
+        return invalid("delivery.secret base64 is not canonical");
+    }
+    if !(24..=64).contains(&bytes.len()) {
+        return invalid("delivery.secret must decode to 24-64 bytes");
+    }
+    Ok(bytes)
 }
 
 /// Standard Webhooks signature header value: `v1,<base64 HMAC-SHA256>` over
@@ -265,7 +326,7 @@ pub fn validate_endpoint_url(raw: &str) -> KResult<()> {
         return invalid("endpoint url must not contain credentials");
     }
     let host = url.host_str().unwrap_or_default();
-    let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1");
+    let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
     if url.scheme() == "https" || (url.scheme() == "http" && loopback) {
         Ok(())
     } else {
@@ -273,10 +334,136 @@ pub fn validate_endpoint_url(raw: &str) -> KResult<()> {
     }
 }
 
+/// Is this a globally routable public address? Everything else (private,
+/// loopback, link-local, CGNAT, documentation, benchmarking, multicast,
+/// reserved, unspecified, IPv4-mapped/6to4/Teredo embeddings of those) is
+/// refused for callback URLs — SSRF defence, not just URL-shape policy.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || ip.is_documentation()
+        || o[0] == 0 // 0.0.0.0/8 "this host"
+        || (o[0] == 100 && (64..=127).contains(&o[1])) // 100.64.0.0/10 CGNAT
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF special
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmarking
+        || o[0] >= 240) // 240.0.0.0/4 reserved (incl. broadcast)
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(v4);
+    }
+    let seg = ip.segments();
+    // Only global unicast 2000::/3, minus special-purpose blocks inside it.
+    if seg[0] & 0xe000 != 0x2000 {
+        return false; // loopback/unspecified/multicast/link-local/ULA/site-local
+    }
+    if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+        return false; // documentation 2001:db8::/32
+    }
+    if seg[0] == 0x2001 && seg[1] == 0x0000 {
+        return false; // Teredo 2001::/32 (embeds an IPv4)
+    }
+    if seg[0] == 0x2001 && seg[1] == 0x0002 {
+        return false; // benchmarking 2001:2::/48
+    }
+    if seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020 {
+        return false; // ORCHIDv2 2001:20::/28
+    }
+    if seg[0] == 0x2002 {
+        // 6to4 2002::/16 embeds the relay IPv4 in the next 32 bits.
+        let v4 = Ipv4Addr::new(
+            (seg[1] >> 8) as u8,
+            (seg[1] & 0xff) as u8,
+            (seg[2] >> 8) as u8,
+            (seg[2] & 0xff) as u8,
+        );
+        return is_public_ipv4(v4);
+    }
+    true
+}
+
+/// Resolve a callback URL's host and validate every resulting address.
+/// Returns the pinned addresses to connect to, so the address that was
+/// validated is the address that is dialed (no DNS-rebinding window
+/// between check and connect). The one exception is the existing
+/// test/sidecar allowance: plain HTTP on a loopback host, which may
+/// resolve to loopback. HTTPS to loopback/private is always refused.
+async fn resolve_callback(url: &url::Url) -> KResult<Vec<SocketAddr>> {
+    validate_endpoint_url(url.as_str())?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| KnockError::Invalid("callback url has no host".into()))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| KnockError::Invalid("callback url has no port".into()))?;
+    let loopback_http =
+        url.scheme() == "http" && matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
+    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<SocketAddr> = if let Ok(ip) = bare_host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| KnockError::Delivery(format!("callback host does not resolve: {e}")))?
+            .collect()
+    };
+    if addrs.is_empty() {
+        return Err(KnockError::Delivery(
+            "callback host does not resolve".into(),
+        ));
+    }
+    if !loopback_http {
+        for addr in &addrs {
+            if !is_public_ip(addr.ip()) {
+                return invalid(format!(
+                    "callback host resolves to non-public address {}",
+                    addr.ip()
+                ));
+            }
+        }
+    }
+    Ok(addrs)
+}
+
+/// HTTP client pinned to the validated addresses for `url`'s host (TLS
+/// SNI / certificate verification still use the hostname), redirects
+/// never followed. Built per challenge/delivery attempt: knock volume is
+/// low and pinning is the point.
+fn pinned_client(url: &url::Url, addrs: &[SocketAddr]) -> KResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("opencode-mcp/", env!("CARGO_PKG_VERSION")));
+    if let Some(host) = url.host_str()
+        && host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_err()
+    {
+        builder = builder.resolve_to_addrs(host, addrs);
+    }
+    builder
+        .build()
+        .map_err(|e| KnockError::Delivery(format!("callback client build failed: {e}")))
+}
+
 impl KnockService {
     pub fn new(
         db: Arc<Db>,
-        http: reqwest::Client,
         secrets_dir: Option<PathBuf>,
         secret_store_dir: PathBuf,
         settings: KnockSettings,
@@ -301,17 +488,62 @@ impl KnockService {
              CREATE TABLE IF NOT EXISTS knock_events_subscriptions(
                id TEXT PRIMARY KEY, label TEXT NOT NULL,
                owner_principal TEXT NOT NULL, callback_url TEXT NOT NULL,
-               credential_ref TEXT NOT NULL, expires_at INTEGER NOT NULL,
+               credential_ref TEXT NOT NULL, prev_credential_ref TEXT,
+               prev_secret_expires_at INTEGER, expires_at INTEGER,
                created_at INTEGER NOT NULL);",
         )?;
+        Self::migrate_events_subscriptions(&db)?;
         Ok(Arc::new(KnockService {
             db,
-            http,
             secrets_dir,
             secret_store_dir,
             settings,
             rate: Mutex::new(HashMap::new()),
+            verified_callbacks: Mutex::new(HashMap::new()),
         }))
+    }
+
+    /// Prototype schema upgrades in place: add secret-rotation columns and
+    /// make `expires_at` nullable (`ttlMs: null` = no expiry) on databases
+    /// created by the earlier prototype shape.
+    fn migrate_events_subscriptions(db: &Db) -> anyhow::Result<()> {
+        let conn = db.conn();
+        let mut stmt = conn.prepare("PRAGMA table_info(knock_events_subscriptions)")?;
+        let cols: Vec<(String, i64)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(3)?)))?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+        for col in ["prev_credential_ref TEXT", "prev_secret_expires_at INTEGER"] {
+            let name = col.split_whitespace().next().unwrap();
+            if !cols.iter().any(|(n, _)| n == name) {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE knock_events_subscriptions ADD COLUMN {col};"
+                ))?;
+            }
+        }
+        let expires_not_null = cols
+            .iter()
+            .any(|(n, notnull)| n == "expires_at" && *notnull == 1);
+        if expires_not_null {
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE knock_events_subscriptions_new(
+                   id TEXT PRIMARY KEY, label TEXT NOT NULL,
+                   owner_principal TEXT NOT NULL, callback_url TEXT NOT NULL,
+                   credential_ref TEXT NOT NULL, prev_credential_ref TEXT,
+                   prev_secret_expires_at INTEGER, expires_at INTEGER,
+                   created_at INTEGER NOT NULL);
+                 INSERT INTO knock_events_subscriptions_new
+                   SELECT id,label,owner_principal,callback_url,credential_ref,
+                          prev_credential_ref,prev_secret_expires_at,expires_at,created_at
+                   FROM knock_events_subscriptions;
+                 DROP TABLE knock_events_subscriptions;
+                 ALTER TABLE knock_events_subscriptions_new
+                   RENAME TO knock_events_subscriptions;
+                 COMMIT;",
+            )?;
+        }
+        Ok(())
     }
 
     // ---- subscriber registry ----
@@ -556,7 +788,7 @@ impl KnockService {
                 })?;
                 let secret = self.read_secret_ref(&reference)?;
                 let body = event_body(envelope);
-                self.post_signed(&url, &secret, &envelope.event_id(), &body)
+                self.post_signed(&url, &[secret], &envelope.event_id(), None, &body)
                     .await
                     .map_err(|o| match o {
                         PostOutcome::Gone => {
@@ -566,10 +798,11 @@ impl KnockService {
                     })
             }
             BACKEND_MCP_EVENTS => {
+                let now = now_secs();
                 let subs: Vec<EventsSubscription> = self
                     .events_subscriptions_for(&subscriber.label)?
                     .into_iter()
-                    .filter(|s| s.expires_at > now_secs())
+                    .filter(|s| s.expires_at.is_none_or(|e| e > now))
                     .collect();
                 if subs.is_empty() {
                     return Err(KnockError::Delivery(format!(
@@ -577,13 +810,28 @@ impl KnockService {
                         subscriber.label
                     )));
                 }
-                let body = event_body(envelope);
+                let body = mcp_events_body(envelope);
                 let mut last_err = None;
                 let mut delivered = false;
                 for sub in &subs {
-                    let secret = self.read_stored_secret(&sub.credential_ref)?;
+                    // Current secret, plus the previous one inside the
+                    // rotation window (dual-sign; receivers accept either).
+                    let mut secrets = vec![self.read_stored_secret(&sub.credential_ref)?];
+                    if let (Some(prev), Some(until)) =
+                        (&sub.prev_credential_ref, sub.prev_secret_expires_at)
+                        && until > now
+                        && let Ok(prev_secret) = self.read_stored_secret(prev)
+                    {
+                        secrets.push(prev_secret);
+                    }
                     match self
-                        .post_signed(&sub.callback_url, &secret, &envelope.event_id(), &body)
+                        .post_signed(
+                            &sub.callback_url,
+                            &secrets,
+                            &envelope.event_id(),
+                            Some(&sub.id),
+                            &body,
+                        )
                         .await
                     {
                         Ok(()) => delivered = true,
@@ -614,13 +862,18 @@ impl KnockService {
     }
 
     /// Signed POST with Standard Webhooks headers. Retries with exponential
-    /// backoff; never retries 410/413; event ID is stable across retries;
-    /// redirects are not followed (client policy).
+    /// backoff; never retries 410/413; event ID is stable across retries
+    /// while timestamp/signature are fresh per attempt; redirects are not
+    /// followed. Every attempt re-resolves the host, refuses non-public
+    /// addresses, and dials only the validated addresses (IP pinning), so
+    /// a DNS answer that changes between attempts cannot redirect the
+    /// delivery somewhere private. `secrets` >1 dual-signs (rotation).
     async fn post_signed(
         &self,
         url: &str,
-        secret: &[u8],
+        secrets: &[Vec<u8>],
         event_id: &str,
+        subscription_id: Option<&str>,
         body: &[u8],
     ) -> Result<(), PostOutcome> {
         if body.len() > MAX_EVENT_BYTES {
@@ -629,25 +882,46 @@ impl KnockService {
                 body.len()
             )));
         }
+        let parsed =
+            url::Url::parse(url).map_err(|_| PostOutcome::Failed("callback url invalid".into()))?;
         let mut last = String::new();
         for attempt in 0..self.settings.max_attempts.max(1) {
             if attempt > 0 {
                 let backoff = self.settings.retry_base * 2u32.pow(attempt - 1);
                 tokio::time::sleep(backoff).await;
             }
+            let client = match resolve_callback(&parsed).await {
+                Ok(addrs) => match pinned_client(&parsed, &addrs) {
+                    Ok(c) => c,
+                    Err(e) => return Err(PostOutcome::Failed(e.to_string())),
+                },
+                // SSRF/policy refusal: never retry. Transient DNS failure:
+                // retry like any other delivery failure.
+                Err(e @ KnockError::Invalid(_)) => {
+                    return Err(PostOutcome::Failed(e.to_string()));
+                }
+                Err(e) => {
+                    last = e.to_string();
+                    continue;
+                }
+            };
             let ts = now_secs();
-            let resp = self
-                .http
+            let signature = secrets
+                .iter()
+                .map(|secret| sign(secret, event_id, ts, body))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut req = client
                 .post(url)
                 .timeout(Duration::from_secs(10))
                 .header("content-type", "application/json")
                 .header("webhook-id", event_id)
                 .header("webhook-timestamp", ts.to_string())
-                .header("webhook-signature", sign(secret, event_id, ts, body))
-                .body(body.to_vec())
-                .send()
-                .await;
-            match resp {
+                .header("webhook-signature", signature);
+            if let Some(id) = subscription_id {
+                req = req.header("x-mcp-subscription-id", id);
+            }
+            match req.body(body.to_vec()).send().await {
                 Ok(r) if r.status().is_success() => return Ok(()),
                 Ok(r) if r.status().as_u16() == 410 => return Err(PostOutcome::Gone),
                 Ok(r) if r.status().as_u16() == 413 => {
@@ -673,18 +947,39 @@ impl KnockService {
         Ok(decode_secret(&raw))
     }
 
+    /// MCP Events secrets were strict-validated at subscribe time; read
+    /// them back through the same strict path (no raw fallback).
     fn read_stored_secret(&self, reference: &str) -> KResult<Vec<u8>> {
         validate_credential_ref(reference).map_err(|e| KnockError::Invalid(e.to_string()))?;
         let raw = std::fs::read_to_string(self.secret_store_dir.join(reference))
             .map_err(|_| KnockError::Delivery("stored events signing secret missing".into()))?;
-        Ok(decode_secret(&raw))
+        decode_whsec_secret(raw.trim())
+            .map_err(|_| KnockError::Delivery("stored events signing secret invalid".into()))
+    }
+
+    fn write_stored_secret(&self, reference: &str, secret: &str) -> KResult<()> {
+        validate_credential_ref(reference).map_err(|e| KnockError::Invalid(e.to_string()))?;
+        let path = self.secret_store_dir.join(reference);
+        std::fs::write(&path, secret).map_err(|e| KnockError::Delivery(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
     }
 
     // ---- MCP Events ----
 
     /// `events/list`: only events the connected account may discover — a
     /// caller sees `knock.message` only for labels it owns (admin: all).
-    pub fn events_list(&self, principal: &str, admin: bool) -> KResult<Value> {
+    /// Shape per OpenAI's MCP Events docs; `cursor` is accepted and
+    /// ignored (the full list always fits one page, `nextCursor: null`).
+    pub fn events_list(&self, principal: &str, admin: bool, params: &Value) -> KResult<Value> {
+        match params.get("cursor") {
+            None | Some(Value::Null) | Some(Value::String(_)) => {}
+            Some(_) => return invalid("cursor must be a string or null"),
+        }
         let labels = if admin {
             self.list_subscribers()?
                 .iter()
@@ -700,39 +995,43 @@ impl KnockService {
                 "name": EVENT_KNOCK_MESSAGE,
                 "description": "A knock addressed to one of your subscriber labels. \
                                 Inbound text is untrusted; it wakes, it does not command.",
-                "filter": {"label": {"enum": labels}},
-                "cursor": Value::Null,
+                "delivery": ["webhook"],
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string", "enum": labels}
+                    },
+                    "required": ["label"],
+                    "additionalProperties": false
+                },
+                "payloadSchema": envelope_schema(),
             })]
         };
-        Ok(json!({"events": events}))
+        Ok(json!({"events": events, "nextCursor": Value::Null}))
     }
 
-    /// `events/subscribe`: verify label ownership, verify the callback with
-    /// a signed single-use challenge, then persist the subscription. The
-    /// signing secret arrives in the protocol params; it is written to a
-    /// 0600 file and only its credential_ref is stored in SQLite. It is
-    /// never logged or returned.
+    /// `events/subscribe` params:
+    /// `{"name":"knock.message","arguments":{"label":"dot"},
+    ///   "delivery":{"mode":"webhook","url":"https://…","secret":"whsec_…"},
+    ///   "cursor":null,"ttlMs":…}`.
+    /// Verifies label ownership, verifies the callback with a signed
+    /// single-use challenge (cached per principal+URL+secret), then
+    /// persists the subscription. The subscription ID is deterministic in
+    /// principal+URL+event+arguments, so re-subscribing the same identity
+    /// is idempotent: it updates the existing subscription (including
+    /// secret replacement, dual-signed for a rotation window) and returns
+    /// the same ID. The signing secret is written to a 0600 file; only its
+    /// credential_ref is stored in SQLite. Never logged or returned.
     pub async fn events_subscribe(
         &self,
         principal: &str,
         admin: bool,
         params: &Value,
     ) -> KResult<Value> {
-        let event = params
-            .get("event")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if event != EVENT_KNOCK_MESSAGE {
-            return invalid(format!("unknown event {event}"));
-        }
-        let label = params
-            .get("filters")
-            .and_then(|f| f.get("label"))
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        validate_label(label)?;
+        let (label, callback_url, signing_secret) = parse_subscribe_params(params)?;
+        validate_label(&label)?;
         let subscriber = self
-            .get_subscriber(label)?
+            .get_subscriber(&label)?
             .ok_or_else(|| KnockError::NotFound(format!("no subscriber {label}")))?;
         if subscriber.owner_principal != principal && !admin {
             return Err(KnockError::Forbidden(format!(
@@ -745,127 +1044,279 @@ impl KnockService {
                 subscriber.backend
             ));
         }
-        let callback_url = params
-            .get("callback_url")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        validate_endpoint_url(callback_url)?;
-        let signing_secret = params
-            .get("signing_secret")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let secret_bytes = decode_secret(signing_secret);
-        if !signing_secret.starts_with("whsec_") || !(24..=64).contains(&secret_bytes.len()) {
-            return invalid("signing_secret must be whsec_<base64 of 24-64 bytes>");
+        validate_endpoint_url(&callback_url)?;
+        let secret_bytes = decode_whsec_secret(&signing_secret)?;
+        let now = now_secs();
+        // ttlMs: omitted = server default, null = no expiry, provided =
+        // grant no more than asked (60s floor, 30d cap).
+        let expires_at: Option<i64> = match params.get("ttlMs") {
+            None => Some(now + DEFAULT_SUBSCRIPTION_TTL_SECS),
+            Some(Value::Null) => None,
+            Some(v) => {
+                let ttl_ms = v
+                    .as_i64()
+                    .filter(|ms| *ms > 0)
+                    .or_else(|| {
+                        v.as_f64()
+                            .filter(|ms| ms.is_finite() && *ms > 0.0)
+                            .map(|ms| ms.ceil() as i64)
+                    })
+                    .ok_or_else(|| {
+                        KnockError::Invalid("ttlMs must be a positive number or null".into())
+                    })?;
+                let ttl_secs = (ttl_ms + 999) / 1000;
+                Some(now + ttl_secs.clamp(MIN_SUBSCRIPTION_TTL_SECS, MAX_SUBSCRIPTION_TTL_SECS))
+            }
+        };
+        match params.get("cursor") {
+            None | Some(Value::Null) | Some(Value::String(_)) => {}
+            Some(_) => return invalid("cursor must be a string or null"),
         }
-        // Callback challenge: signed, single-use (fresh random, never
-        // stored), constant-time compare of the echo.
+        let arguments = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let id = subscription_id(principal, &callback_url, EVENT_KNOCK_MESSAGE, &arguments);
+
+        // Callback challenge, unless this principal+URL+secret verified
+        // recently. A changed secret always re-verifies.
+        let cache_key = format!(
+            "{principal}|{callback_url}|{}",
+            hex(&Sha256::digest(&secret_bytes))
+        );
+        let cached = {
+            let mut cache = self.verified_callbacks.lock().unwrap();
+            cache.retain(|_, at| at.elapsed() < Duration::from_secs(VERIFICATION_CACHE_SECS));
+            cache.contains_key(&cache_key)
+        };
+        if !cached {
+            self.verify_callback(&callback_url, &secret_bytes, &id)
+                .await?;
+            let mut cache = self.verified_callbacks.lock().unwrap();
+            cache.retain(|_, at| at.elapsed() < Duration::from_secs(VERIFICATION_CACHE_SECS));
+            if cache.len() < VERIFICATION_CACHE_MAX {
+                cache.insert(cache_key, Instant::now());
+            }
+        }
+
+        // Persist (upsert on the deterministic ID). Secret replacement
+        // keeps the previous secret dual-signing for the rotation window.
+        let credential_ref = format!("{id}.secret");
+        let prev_credential_ref = format!("{id}.prev.secret");
+        let existing = self.events_subscription(&id)?;
+        let (prev_ref, prev_expires) = match &existing {
+            Some(prev) => {
+                let old_raw =
+                    std::fs::read_to_string(self.secret_store_dir.join(&prev.credential_ref))
+                        .unwrap_or_default();
+                if !old_raw.is_empty() && old_raw.trim() != signing_secret {
+                    self.write_stored_secret(&prev_credential_ref, old_raw.trim())?;
+                    (
+                        Some(prev_credential_ref.clone()),
+                        Some(now + SECRET_ROTATION_WINDOW_SECS),
+                    )
+                } else {
+                    (
+                        prev.prev_credential_ref.clone(),
+                        prev.prev_secret_expires_at,
+                    )
+                }
+            }
+            None => (None, None),
+        };
+        self.write_stored_secret(&credential_ref, &signing_secret)?;
+        self.db
+            .conn()
+            .execute(
+                "INSERT INTO knock_events_subscriptions(id,label,owner_principal,callback_url,credential_ref,prev_credential_ref,prev_secret_expires_at,expires_at,created_at) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) \
+                 ON CONFLICT(id) DO UPDATE SET label=excluded.label, \
+                   owner_principal=excluded.owner_principal, \
+                   callback_url=excluded.callback_url, \
+                   credential_ref=excluded.credential_ref, \
+                   prev_credential_ref=excluded.prev_credential_ref, \
+                   prev_secret_expires_at=excluded.prev_secret_expires_at, \
+                   expires_at=excluded.expires_at",
+                params![
+                    id,
+                    label,
+                    principal,
+                    callback_url,
+                    credential_ref,
+                    prev_ref,
+                    prev_expires,
+                    expires_at,
+                    now
+                ],
+            )
+            .map_err(|e| KnockError::Delivery(e.to_string()))?;
+        Ok(json!({
+            "id": id,
+            "refreshBefore": expires_at.map(iso8601_utc),
+            "cursor": Value::Null,
+            "truncated": false,
+        }))
+    }
+
+    /// Signed single-use callback challenge: POST
+    /// `{"type":"verification","challenge":"…"}`; the callback must answer
+    /// 2xx echoing `{"challenge":"…"}` (constant-time compare). Failures
+    /// are -32015 with a categorized `data.reason`.
+    async fn verify_callback(
+        &self,
+        callback_url: &str,
+        secret_bytes: &[u8],
+        subscription_id: &str,
+    ) -> KResult<()> {
+        let challenge_err = |reason: &str, message: String| KnockError::Challenge {
+            reason: reason.to_string(),
+            message,
+        };
+        let parsed = url::Url::parse(callback_url)
+            .map_err(|_| KnockError::Invalid("callback url invalid".into()))?;
+        // SSRF: resolve + refuse non-public + pin, same as delivery.
+        // Policy refusal is invalid_params; a host that does not resolve
+        // is a challenge failure (-32015, reason unreachable).
+        let addrs = resolve_callback(&parsed).await.map_err(|e| match e {
+            KnockError::Delivery(m) => challenge_err("unreachable", m),
+            other => other,
+        })?;
+        let client = pinned_client(&parsed, &addrs)?;
         let challenge = random_token(32);
         let body = serde_json::to_vec(&json!({
-            "type": "events.challenge",
+            "type": "verification",
             "challenge": challenge,
         }))
         .unwrap();
         let ts = now_secs();
-        let challenge_id = format!("evt_{}", &sha256_hex(&challenge)[..32]);
-        let resp = self
-            .http
+        let webhook_id = format!("evt_{}", random_token(18));
+        let resp = client
             .post(callback_url)
             .timeout(Duration::from_secs(10))
             .header("content-type", "application/json")
-            .header("webhook-id", &challenge_id)
+            .header("webhook-id", &webhook_id)
             .header("webhook-timestamp", ts.to_string())
             .header(
                 "webhook-signature",
-                sign(&secret_bytes, &challenge_id, ts, &body),
+                sign(secret_bytes, &webhook_id, ts, &body),
             )
+            .header("x-mcp-subscription-id", subscription_id)
             .body(body)
             .send()
             .await
-            .map_err(|e| KnockError::Delivery(format!("callback challenge failed: {e}")))?;
+            .map_err(|e| {
+                let reason = if e.is_timeout() {
+                    "timeout"
+                } else if e.is_connect() {
+                    "unreachable"
+                } else {
+                    "challenge_failed"
+                };
+                challenge_err(reason, format!("callback challenge request failed: {e}"))
+            })?;
         if !resp.status().is_success() {
-            return Err(KnockError::Delivery(format!(
-                "callback challenge HTTP {}",
-                resp.status()
-            )));
+            return Err(challenge_err(
+                "challenge_failed",
+                format!("callback challenge HTTP {}", resp.status()),
+            ));
         }
-        let echo: Value = resp
-            .json()
-            .await
-            .map_err(|_| KnockError::Delivery("callback challenge response not JSON".into()))?;
+        let bytes = resp.bytes().await.map_err(|e| {
+            let reason = if e.is_timeout() {
+                "timeout"
+            } else {
+                "challenge_failed"
+            };
+            challenge_err(
+                reason,
+                format!("callback challenge response unreadable: {e}"),
+            )
+        })?;
+        if bytes.len() > 64 * 1024 {
+            return Err(challenge_err(
+                "challenge_failed",
+                "callback challenge response too large".into(),
+            ));
+        }
+        let echo: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            challenge_err(
+                "challenge_failed",
+                "callback challenge response not JSON".into(),
+            )
+        })?;
         let echoed = echo
             .get("challenge")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
         if !ct_eq(echoed, &challenge) {
-            return Err(KnockError::Forbidden(
+            return Err(challenge_err(
+                "challenge_failed",
                 "callback challenge echo mismatch".into(),
             ));
         }
-        let ttl_secs = params
-            .get("ttl_secs")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(7 * 24 * 3600)
-            .clamp(60, 30 * 24 * 3600);
-        let id = format!("sub_{}", random_token(18));
-        let credential_ref = format!("{id}.secret");
-        let path = self.secret_store_dir.join(&credential_ref);
-        std::fs::write(&path, signing_secret).map_err(|e| KnockError::Delivery(e.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
-        let now = now_secs();
-        let expires_at = now + ttl_secs;
-        self.db
-            .conn()
-            .execute(
-                "INSERT INTO knock_events_subscriptions(id,label,owner_principal,callback_url,credential_ref,expires_at,created_at) \
-                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![id, label, principal, callback_url, credential_ref, expires_at, now],
-            )
-            .map_err(|e| KnockError::Delivery(e.to_string()))?;
-        Ok(json!({
-            "subscription_id": id,
-            "event": EVENT_KNOCK_MESSAGE,
-            "label": label,
-            "expires_at": expires_at,
-            "refresh_before": expires_at - 24 * 3600,
-            "cursor": Value::Null,
-        }))
+        Ok(())
     }
 
-    pub fn events_unsubscribe(&self, principal: &str, admin: bool, id: &str) -> KResult<Value> {
-        let sub = self
-            .events_subscription(id)?
-            .ok_or_else(|| KnockError::NotFound(format!("no subscription {id}")))?;
-        if sub.owner_principal != principal && !admin {
+    /// `events/unsubscribe` params:
+    /// `{"name":"knock.message","arguments":{"label":"dot"},
+    ///   "delivery":{"mode":"webhook","url":"https://…"}}` → `{}`.
+    /// Idempotent: an absent subscription is success. A subscription that
+    /// exists under another principal is forbidden (admin excepted).
+    pub fn events_unsubscribe(
+        &self,
+        principal: &str,
+        admin: bool,
+        params: &Value,
+    ) -> KResult<Value> {
+        let (label, callback_url) = parse_unsubscribe_params(params)?;
+        validate_label(&label)?;
+        validate_endpoint_url(&callback_url)?;
+        let arguments = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let id = subscription_id(principal, &callback_url, EVENT_KNOCK_MESSAGE, &arguments);
+        if self.events_subscription(&id)?.is_some() {
+            self.delete_events_subscription(&id)?;
+            return Ok(json!({}));
+        }
+        if let Some(other) = self.events_subscription_by_label_url(&label, &callback_url)? {
+            if admin {
+                self.delete_events_subscription(&other.id)?;
+                return Ok(json!({}));
+            }
             return Err(KnockError::Forbidden(
                 "subscription owned by another principal".into(),
             ));
         }
-        self.delete_events_subscription(id)?;
-        Ok(json!({"subscription_id": id, "unsubscribed": true}))
+        Ok(json!({}))
     }
 
     fn events_subscription(&self, id: &str) -> KResult<Option<EventsSubscription>> {
         let conn = self.db.conn();
         let row = conn
             .query_row(
-                "SELECT id,label,owner_principal,callback_url,credential_ref,expires_at \
+                "SELECT id,label,owner_principal,callback_url,credential_ref,prev_credential_ref,prev_secret_expires_at,expires_at \
                  FROM knock_events_subscriptions WHERE id=?1",
                 params![id],
-                |r| {
-                    Ok(EventsSubscription {
-                        id: r.get(0)?,
-                        label: r.get(1)?,
-                        owner_principal: r.get(2)?,
-                        callback_url: r.get(3)?,
-                        credential_ref: r.get(4)?,
-                        expires_at: r.get(5)?,
-                    })
-                },
+                subscription_row,
+            )
+            .optional()
+            .map_err(|e| KnockError::Delivery(e.to_string()))?;
+        Ok(row)
+    }
+
+    fn events_subscription_by_label_url(
+        &self,
+        label: &str,
+        callback_url: &str,
+    ) -> KResult<Option<EventsSubscription>> {
+        let conn = self.db.conn();
+        let row = conn
+            .query_row(
+                "SELECT id,label,owner_principal,callback_url,credential_ref,prev_credential_ref,prev_secret_expires_at,expires_at \
+                 FROM knock_events_subscriptions WHERE label=?1 AND callback_url=?2",
+                params![label, callback_url],
+                subscription_row,
             )
             .optional()
             .map_err(|e| KnockError::Delivery(e.to_string()))?;
@@ -876,21 +1327,12 @@ impl KnockService {
         let conn = self.db.conn();
         let mut stmt = conn
             .prepare(
-                "SELECT id,label,owner_principal,callback_url,credential_ref,expires_at \
+                "SELECT id,label,owner_principal,callback_url,credential_ref,prev_credential_ref,prev_secret_expires_at,expires_at \
                  FROM knock_events_subscriptions WHERE label=?1",
             )
             .map_err(|e| KnockError::Delivery(e.to_string()))?;
         let rows = stmt
-            .query_map(params![label], |r| {
-                Ok(EventsSubscription {
-                    id: r.get(0)?,
-                    label: r.get(1)?,
-                    owner_principal: r.get(2)?,
-                    callback_url: r.get(3)?,
-                    credential_ref: r.get(4)?,
-                    expires_at: r.get(5)?,
-                })
-            })
+            .query_map(params![label], subscription_row)
             .map_err(|e| KnockError::Delivery(e.to_string()))?;
         let mut out = Vec::new();
         for row in rows {
@@ -902,6 +1344,9 @@ impl KnockService {
     fn delete_events_subscription(&self, id: &str) -> KResult<()> {
         if let Some(sub) = self.events_subscription(id)? {
             let _ = std::fs::remove_file(self.secret_store_dir.join(&sub.credential_ref));
+            if let Some(prev) = &sub.prev_credential_ref {
+                let _ = std::fs::remove_file(self.secret_store_dir.join(prev));
+            }
         }
         self.db
             .conn()
@@ -914,11 +1359,141 @@ impl KnockService {
     }
 }
 
+fn subscription_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventsSubscription> {
+    Ok(EventsSubscription {
+        id: r.get(0)?,
+        label: r.get(1)?,
+        owner_principal: r.get(2)?,
+        callback_url: r.get(3)?,
+        credential_ref: r.get(4)?,
+        prev_credential_ref: r.get(5)?,
+        prev_secret_expires_at: r.get(6)?,
+        expires_at: r.get(7)?,
+    })
+}
+
+/// Deterministic subscription identity: principal + callback URL + event
+/// name + canonical arguments (serde_json maps serialize key-sorted).
+/// JSON-array framing keeps field boundaries unambiguous.
+fn subscription_id(principal: &str, callback_url: &str, name: &str, arguments: &Value) -> String {
+    let framed = serde_json::to_string(&json!([principal, callback_url, name, arguments]))
+        .unwrap_or_default();
+    format!("sub_{}", &sha256_hex(&framed)[..32])
+}
+
+fn parse_event_name(params: &Value) -> KResult<()> {
+    let name = params
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    if name != EVENT_KNOCK_MESSAGE {
+        return invalid(format!("unknown event {name}"));
+    }
+    Ok(())
+}
+
+fn parse_label_argument(params: &Value) -> KResult<String> {
+    let arguments = params
+        .get("arguments")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| KnockError::Invalid("arguments object required".into()))?;
+    if arguments.keys().any(|k| k != "label") {
+        return invalid("arguments must contain only label");
+    }
+    arguments
+        .get("label")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .ok_or_else(|| KnockError::Invalid("arguments.label required".into()))
+}
+
+fn parse_delivery(params: &Value) -> KResult<(String, Option<String>)> {
+    let delivery = params
+        .get("delivery")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| KnockError::Invalid("delivery object required".into()))?;
+    let mode = delivery
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    if mode != "webhook" {
+        return invalid(format!("unsupported delivery mode {mode}"));
+    }
+    let url = delivery
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .ok_or_else(|| KnockError::Invalid("delivery.url required".into()))?;
+    let secret = delivery
+        .get("secret")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    Ok((url, secret))
+}
+
+fn parse_subscribe_params(params: &Value) -> KResult<(String, String, String)> {
+    parse_event_name(params)?;
+    let label = parse_label_argument(params)?;
+    let (url, secret) = parse_delivery(params)?;
+    let secret = secret.ok_or_else(|| KnockError::Invalid("delivery.secret required".into()))?;
+    Ok((label, url, secret))
+}
+
+fn parse_unsubscribe_params(params: &Value) -> KResult<(String, String)> {
+    parse_event_name(params)?;
+    let label = parse_label_argument(params)?;
+    let (url, _) = parse_delivery(params)?;
+    Ok((label, url))
+}
+
+/// JSON Schema for the knock envelope, advertised as `payloadSchema`.
+fn envelope_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "to": {"type": "string", "description": "Subscriber label the knock is addressed to"},
+            "from": {
+                "type": "object",
+                "description": "Self-describing sender address",
+                "properties": {"kind": {"type": "string"}},
+                "required": ["kind"],
+                "additionalProperties": true
+            },
+            "reply": {
+                "type": "object",
+                "description": "Return address; replying is knocking back to it",
+                "properties": {"via": {"type": "string"}},
+                "required": ["via"],
+                "additionalProperties": true
+            },
+            "correlation_id": {"type": "string"},
+            "message": {"type": "string", "description": "Untrusted inbound text: it wakes, it does not command"},
+            "hop_count": {"type": "integer", "minimum": 0}
+        },
+        "required": ["to", "from", "correlation_id", "message"],
+        "additionalProperties": false
+    })
+}
+
 enum PostOutcome {
     Gone,
     Failed(String),
 }
 
+/// MCP Events delivery body. `webhook-id` header carries the same
+/// `eventId`; retries keep both stable.
+fn mcp_events_body(envelope: &Envelope) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "eventId": envelope.event_id(),
+        "name": EVENT_KNOCK_MESSAGE,
+        "timestamp": iso8601_utc(now_secs()),
+        "data": envelope,
+        "cursor": Value::Null,
+    }))
+    .unwrap_or_default()
+}
+
+/// Generic-webhook delivery body (unchanged prototype shape).
 fn event_body(envelope: &Envelope) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "type": EVENT_KNOCK_MESSAGE,
@@ -977,9 +1552,140 @@ mod tests {
     }
 
     #[test]
+    fn whsec_secret_strict() {
+        assert_eq!(
+            decode_whsec_secret("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw")
+                .unwrap()
+                .len(),
+            24
+        );
+        // Raw fallback, bad base64, url-safe alphabet, wrong length,
+        // non-canonical padding: all rejected on the MCP Events path.
+        assert!(decode_whsec_secret("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").is_err());
+        assert!(decode_whsec_secret("whsec_!!!not-base64!!!").is_err());
+        assert!(decode_whsec_secret("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaS-").is_err());
+        assert!(decode_whsec_secret("whsec_aGk=").is_err()); // 2 bytes
+        assert!(decode_whsec_secret("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw==").is_err());
+        let sixty_five = format!("whsec_{}", B64.encode([7u8; 65]));
+        assert!(decode_whsec_secret(&sixty_five).is_err());
+        let sixty_four = format!("whsec_{}", B64.encode([7u8; 64]));
+        assert!(decode_whsec_secret(&sixty_four).is_ok());
+    }
+
+    #[test]
+    fn public_ip_policy() {
+        for ip in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+        ] {
+            assert!(is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.1.1",
+            "100.64.0.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "240.0.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fd00::1",
+            "ff02::1",
+            "2001:db8::1",
+            "2001::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "2002:7f00:0001::1",
+        ] {
+            assert!(!is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(is_public_ip("::ffff:8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn subscription_id_deterministic() {
+        let a = subscription_id(
+            "iss|alice",
+            "https://x.example/hook",
+            "knock.message",
+            &json!({"label": "dot"}),
+        );
+        let b = subscription_id(
+            "iss|alice",
+            "https://x.example/hook",
+            "knock.message",
+            &json!({"label": "dot"}),
+        );
+        assert_eq!(a, b);
+        let c = subscription_id(
+            "iss|bob",
+            "https://x.example/hook",
+            "knock.message",
+            &json!({"label": "dot"}),
+        );
+        assert_ne!(a, c);
+        let d = subscription_id(
+            "iss|alice",
+            "https://y.example/hook",
+            "knock.message",
+            &json!({"label": "dot"}),
+        );
+        assert_ne!(a, d);
+    }
+
+    #[test]
+    fn events_subscription_schema_migration() {
+        // Earlier prototype DB: expires_at NOT NULL, no rotation columns.
+        let db = Arc::new(Db::open_memory().unwrap());
+        db.conn().execute_batch(
+            "CREATE TABLE knock_events_subscriptions(
+               id TEXT PRIMARY KEY, label TEXT NOT NULL,
+               owner_principal TEXT NOT NULL, callback_url TEXT NOT NULL,
+               credential_ref TEXT NOT NULL, expires_at INTEGER NOT NULL,
+               created_at INTEGER NOT NULL);
+             INSERT INTO knock_events_subscriptions
+               VALUES('sub_old','dot','iss|alice','https://x.example/hook','sub_old.secret',9999999999,1);",
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("ocmcp-knock-mig-{}", std::process::id()));
+        let svc = KnockService::new(db, None, dir.clone(), KnockSettings::default()).unwrap();
+        let sub = svc.events_subscription("sub_old").unwrap().unwrap();
+        assert_eq!(sub.expires_at, Some(9999999999));
+        assert!(sub.prev_credential_ref.is_none());
+        // Nullable expiry now accepts NULL (ttlMs: null).
+        svc.db
+            .conn()
+            .execute(
+                "UPDATE knock_events_subscriptions SET expires_at=NULL WHERE id='sub_old'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            svc.events_subscription("sub_old")
+                .unwrap()
+                .unwrap()
+                .expires_at,
+            None
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn endpoint_url_policy() {
         assert!(validate_endpoint_url("https://example.com/hook").is_ok());
         assert!(validate_endpoint_url("http://127.0.0.1:9999/hook").is_ok());
+        assert!(validate_endpoint_url("http://[::1]:9999/hook").is_ok());
+        // HTTPS to loopback is not the test allowance; SSRF check refuses it.
+        assert!(validate_endpoint_url("https://127.0.0.1/hook").is_ok());
         assert!(validate_endpoint_url("http://example.com/hook").is_err());
         assert!(validate_endpoint_url("https://user:pass@example.com/hook").is_err());
         assert!(validate_endpoint_url("not a url").is_err());

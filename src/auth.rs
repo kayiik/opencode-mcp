@@ -96,6 +96,14 @@ pub struct Claims {
     pub opencode_use: Option<bool>,
     #[serde(default)]
     pub opencode_admin: Option<bool>,
+    #[serde(default)]
+    pub knock_send: Option<bool>,
+    #[serde(default)]
+    pub knock_admin: Option<bool>,
+    #[serde(default)]
+    pub openbot: Option<bool>,
+    #[serde(default)]
+    pub openbot_admin: Option<bool>,
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
 }
@@ -120,17 +128,35 @@ impl Claims {
             out.extend(a.iter().filter_map(|v| v.as_str().map(|x| x.to_string())));
         }
         // When the IdP emits boolean entitlement claims (Authentik scope
-        // mappings), they are authoritative: the scope string alone may
-        // merely echo what was requested.
-        if self.opencode_use.is_some() || self.opencode_admin.is_some() {
-            out.retain(|s| s != SCOPE_USE && s != SCOPE_ADMIN);
-            if self.opencode_use == Some(true) {
-                out.push(SCOPE_USE.into());
+        // mappings), they are authoritative for every module scope: the
+        // scope string alone may merely echo what was requested, so a
+        // requested-but-unentitled `knock.send` must not survive just
+        // because only the opencode mappings emit booleans. Operators
+        // enabling a module add its boolean claim mapping (knock_send /
+        // knock_admin, openbot / openbot_admin) alongside the scope.
+        let entitlements = [
+            (SCOPE_USE, self.opencode_use),
+            (SCOPE_ADMIN, self.opencode_admin),
+            (SCOPE_KNOCK_SEND, self.knock_send),
+            (SCOPE_KNOCK_ADMIN, self.knock_admin),
+            (SCOPE_OPENBOT, self.openbot),
+            (SCOPE_OPENBOT_ADMIN, self.openbot_admin),
+        ];
+        if entitlements.iter().any(|(_, v)| v.is_some()) {
+            out.retain(|s| !SURFACE_SCOPES.contains(&s.as_str()));
+            for (scope, entitled) in entitlements {
+                if entitled == Some(true) {
+                    out.push(scope.into());
+                }
             }
-            if self.opencode_admin == Some(true) {
-                out.push(SCOPE_ADMIN.into());
-                if !out.iter().any(|s| s == SCOPE_USE) {
-                    out.push(SCOPE_USE.into());
+            // Module admin implies the module's use scope.
+            for (admin, use_scope) in [
+                (SCOPE_ADMIN, SCOPE_USE),
+                (SCOPE_KNOCK_ADMIN, SCOPE_KNOCK_SEND),
+                (SCOPE_OPENBOT_ADMIN, SCOPE_OPENBOT),
+            ] {
+                if out.iter().any(|s| s == admin) && !out.iter().any(|s| s == use_scope) {
+                    out.push(use_scope.into());
                 }
             }
         }
@@ -479,4 +505,54 @@ pub fn load_or_create_signing_key(config: &Config) -> anyhow::Result<Vec<u8>> {
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
     Ok(key.into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claims(v: Value) -> Claims {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn knock_scope_from_string_without_entitlements() {
+        // Generic IdP / downstream token: scope string carries knock.send.
+        let c = claims(json!({"iss": "i", "sub": "s", "scope": "openid knock.send"}));
+        assert!(c.scopes().iter().any(|s| s == SCOPE_KNOCK_SEND));
+    }
+
+    #[test]
+    fn knock_entitlement_claims_authoritative() {
+        // Authentik token: requested scopes echo in the string, booleans decide.
+        let c = claims(json!({
+            "iss": "i", "sub": "s",
+            "scope": "openid opencode.use opencode.admin knock.send knock.admin",
+            "opencode_use": true, "opencode_admin": false,
+            "knock_send": true, "knock_admin": false,
+        }));
+        let scopes = c.scopes();
+        assert!(scopes.iter().any(|s| s == SCOPE_USE), "{scopes:?}");
+        assert!(!scopes.iter().any(|s| s == SCOPE_ADMIN), "{scopes:?}");
+        assert!(scopes.iter().any(|s| s == SCOPE_KNOCK_SEND), "{scopes:?}");
+        assert!(!scopes.iter().any(|s| s == SCOPE_KNOCK_ADMIN), "{scopes:?}");
+    }
+
+    #[test]
+    fn knock_admin_implies_send_and_unentitled_knock_stripped() {
+        let c = claims(json!({
+            "iss": "i", "sub": "s", "scope": "knock.send",
+            "opencode_use": true, "knock_admin": true,
+        }));
+        let scopes = c.scopes();
+        assert!(scopes.iter().any(|s| s == SCOPE_KNOCK_ADMIN), "{scopes:?}");
+        assert!(scopes.iter().any(|s| s == SCOPE_KNOCK_SEND), "{scopes:?}");
+
+        // Only opencode booleans present: echoed knock.send does not survive.
+        let c = claims(json!({
+            "iss": "i", "sub": "s", "scope": "opencode.use knock.send",
+            "opencode_use": true, "opencode_admin": false,
+        }));
+        assert!(!c.scopes().iter().any(|s| s == SCOPE_KNOCK_SEND));
+    }
 }

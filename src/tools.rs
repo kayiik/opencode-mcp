@@ -331,6 +331,15 @@ impl OpenCodeMcp {
 
 #[cfg(feature = "knock")]
 fn knock_err(e: crate::knock::KnockError) -> McpError {
+    // MCP Events callback verification failure: -32015 with categorized
+    // data.reason (challenge_failed | timeout | unreachable).
+    if let Some(reason) = e.challenge_reason() {
+        return McpError::new(
+            ErrorCode(-32015),
+            e.to_string(),
+            Some(json!({"kind": e.kind(), "reason": reason})),
+        );
+    }
     let code = match e.kind() {
         "invalid_params" | "not_found" => ErrorCode::INVALID_PARAMS,
         "forbidden" | "rate_limited" => ErrorCode::INVALID_REQUEST,
@@ -1496,17 +1505,12 @@ impl ServerHandler for OpenCodeMcp {
         let mut capabilities = ServerCapabilities::builder().enable_tools().build();
         #[cfg(feature = "knock")]
         {
-            // MCP Events: advertise the events capability; delivery is
-            // webhook-only via events/subscribe (no polling/streaming).
-            let mut experimental = std::collections::BTreeMap::new();
-            experimental.insert(
-                "events".to_string(),
-                serde_json::Map::from_iter([(
-                    "events".to_string(),
-                    json!([crate::knock::EVENT_KNOCK_MESSAGE]),
-                )]),
-            );
-            capabilities.experimental = Some(experimental);
+            // MCP Events: top-level `capabilities.events = {}` (sibling of
+            // `tools`, not under `experimental`); delivery is webhook-only
+            // via events/subscribe (no polling/streaming). rmcp's
+            // ServerCapabilities.extra is serde-flatten, so this emits
+            // exactly that shape.
+            capabilities.extra.insert("events".to_string(), json!({}));
         }
         ServerConfig::new(capabilities)
             .with_server_info(Implementation::new(
@@ -1579,7 +1583,10 @@ impl ServerHandler for OpenCodeMcp {
         let params = request.params.clone().unwrap_or_else(|| json!({}));
         let admin = auth.has(SCOPE_KNOCK_ADMIN);
         let result = match request.method.as_str() {
-            "events/list" => self.state.knock.events_list(&auth.principal(), admin),
+            "events/list" => self
+                .state
+                .knock
+                .events_list(&auth.principal(), admin, &params),
             "events/subscribe" => {
                 self.state
                     .knock
@@ -1587,13 +1594,9 @@ impl ServerHandler for OpenCodeMcp {
                     .await
             }
             "events/unsubscribe" => {
-                let id = params
-                    .get("subscription_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
                 self.state
                     .knock
-                    .events_unsubscribe(&auth.principal(), admin, id)
+                    .events_unsubscribe(&auth.principal(), admin, &params)
             }
             other => {
                 return Err(McpError::new(
