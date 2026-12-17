@@ -10,9 +10,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::AppState;
+#[cfg(any(feature = "muse", test))]
+use crate::auth::SCOPE_MUSE_CHAT;
 use crate::auth::{
-    SCOPE_ADMIN, SCOPE_APPROVALS_ANSWER, SCOPE_KNOCK_ADMIN, SCOPE_KNOCK_SEND, SCOPE_MUSE_CHAT,
-    SCOPE_OPENBOT, SCOPE_OPENBOT_ADMIN, SCOPE_USE, issue_downstream_token, validate_issuer_jwt,
+    SCOPE_ADMIN, SCOPE_APPROVALS_ANSWER, SCOPE_KNOCK_ADMIN, SCOPE_KNOCK_SEND, SCOPE_OPENBOT,
+    SCOPE_OPENBOT_ADMIN, SCOPE_USE, issue_downstream_token, validate_issuer_jwt,
 };
 use crate::config::TrustedIssuer;
 use crate::db::{AuthCode, OAuthClient, PendingAuth, RefreshToken};
