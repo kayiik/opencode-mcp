@@ -1,7 +1,11 @@
 pub mod auth;
 pub mod config;
 pub mod db;
+#[cfg(feature = "knock")]
+pub mod knock;
 pub mod oauth;
+#[cfg(feature = "openbot")]
+pub mod openbot;
 pub mod opencode;
 pub mod tools;
 pub mod util;
@@ -23,7 +27,7 @@ use rmcp::transport::streamable_http_server::{
 };
 use serde_json::{Value, json};
 
-use auth::{AuthContext, JwksCache, MachineClient, SCOPE_USE, StaticKey};
+use auth::{AuthContext, JwksCache, MachineClient, SCOPE_USE, SURFACE_SCOPES, StaticKey};
 use config::Config;
 use db::Db;
 use opencode::OcClient;
@@ -37,6 +41,10 @@ pub struct AppState {
     pub signing_key: Vec<u8>,
     pub static_keys: Vec<StaticKey>,
     pub machine_clients: Vec<MachineClient>,
+    #[cfg(feature = "knock")]
+    pub knock: Arc<knock::KnockService>,
+    #[cfg(feature = "openbot")]
+    pub openbot: Arc<openbot::OpenBotModule>,
 }
 
 impl AppState {
@@ -61,6 +69,28 @@ impl AppState {
         let signing_key = auth::load_or_create_signing_key(&config)?;
         let static_keys = auth::load_static_keys(config.static_keys_file.as_deref());
         let machine_clients = auth::load_machine_clients(config.machine_clients_file.as_deref());
+        #[cfg(feature = "knock")]
+        let knock = knock::KnockService::new(
+            db.clone(),
+            http.clone(),
+            config.secrets_dir.clone(),
+            config.data_dir.join("knock-secrets"),
+            knock::KnockSettings {
+                rate_per_min: config.knock_rate_per_min,
+                max_hops: config.knock_max_hops,
+                retry_base: Duration::from_millis(config.knock_retry_base_ms),
+                max_attempts: 5,
+            },
+        )?;
+        #[cfg(feature = "openbot")]
+        let openbot = Arc::new(openbot::OpenBotModule {
+            transport: config
+                .openbot_peer_binary
+                .clone()
+                .map(openbot::NativePeerTransport::new),
+            session_credential_ref: config.openbot_session_credential_ref.clone(),
+            secrets_dir: config.secrets_dir.clone(),
+        });
         let state = Arc::new(AppState {
             jwks: Arc::new(JwksCache::new(http.clone())),
             config,
@@ -70,6 +100,10 @@ impl AppState {
             signing_key,
             static_keys,
             machine_clients,
+            #[cfg(feature = "knock")]
+            knock,
+            #[cfg(feature = "openbot")]
+            openbot,
         });
         state.seed_servers()?;
         Ok(state)
@@ -203,7 +237,7 @@ async fn auth_middleware(
             StatusCode::UNAUTHORIZED,
         );
     };
-    if !auth_ctx.has(SCOPE_USE) {
+    if !SURFACE_SCOPES.iter().any(|scope| auth_ctx.has(scope)) {
         return challenge(
             &state,
             Some("insufficient_scope"),
@@ -231,16 +265,28 @@ async fn auth_middleware(
             .and_then(|p| p.get("name"))
             .and_then(|n| n.as_str())
             .unwrap_or_default();
-        if v.get("method").and_then(|m| m.as_str()) == Some("tools/call")
-            && auth::ADMIN_TOOLS.contains(&tool_name)
-            && !auth_ctx.has(auth::SCOPE_ADMIN)
-        {
-            return challenge(
-                &state,
-                Some("insufficient_scope"),
-                "opencode.admin opencode.use",
-                StatusCode::FORBIDDEN,
-            );
+        if v.get("method").and_then(|m| m.as_str()) == Some("tools/call") {
+            // Per-module scope step-up: a knock-only agent token must not
+            // reach opencode tools and vice versa. Handlers re-check.
+            let required: Option<(&str, &str)> = if auth::ADMIN_TOOLS.contains(&tool_name) {
+                Some((auth::SCOPE_ADMIN, "opencode.admin opencode.use"))
+            } else if tool_name.starts_with("knock.") {
+                Some((auth::SCOPE_KNOCK_SEND, "knock.send"))
+            } else if tool_name.starts_with("openbot.") {
+                Some((auth::SCOPE_OPENBOT, "openbot"))
+            } else {
+                Some((SCOPE_USE, "opencode.use"))
+            };
+            if let Some((scope, challenge_scope)) = required
+                && !auth_ctx.has(scope)
+            {
+                return challenge(
+                    &state,
+                    Some("insufficient_scope"),
+                    challenge_scope,
+                    StatusCode::FORBIDDEN,
+                );
+            }
         }
     }
     let mut request = Request::from_parts(parts, Body::from(bytes));
@@ -270,7 +316,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 state.clone(),
                 auth_middleware,
             ));
-    Router::new()
+    let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route(
@@ -291,6 +337,81 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/auth/callback", get(oauth::callback))
         .route("/token", post(oauth::token))
         .route("/revoke", post(oauth::revoke))
-        .merge(protected)
-        .with_state(state)
+        .merge(protected);
+    #[cfg(feature = "knock")]
+    let router = router.route("/knock", post(knock_post));
+    router.with_state(state)
+}
+
+/// Plain HTTPS knock POST for agents without an MCP client. Scoped
+/// per-sender token: a static key (name = sender identity) or any token
+/// carrying `knock.send`. Unknown sender → 401, unscoped → 403.
+#[cfg(feature = "knock")]
+async fn knock_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let auth_ctx = if state.config.auth_disabled {
+        AuthContext::dev()
+    } else {
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| {
+                v.strip_prefix("Bearer ")
+                    .or_else(|| v.strip_prefix("bearer "))
+            })
+            .map(|s| s.trim().to_string());
+        let Some(token) = token else {
+            return challenge(
+                &state,
+                None,
+                auth::SCOPE_KNOCK_SEND,
+                StatusCode::UNAUTHORIZED,
+            );
+        };
+        let Some(ctx) = authenticate(&state, &token).await else {
+            return challenge(
+                &state,
+                Some("invalid_token"),
+                auth::SCOPE_KNOCK_SEND,
+                StatusCode::UNAUTHORIZED,
+            );
+        };
+        ctx
+    };
+    if !auth_ctx.has(auth::SCOPE_KNOCK_SEND) {
+        return challenge(
+            &state,
+            Some("insufficient_scope"),
+            auth::SCOPE_KNOCK_SEND,
+            StatusCode::FORBIDDEN,
+        );
+    }
+    if body.len() > state.config.max_body_bytes {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({"error": "body too large"})),
+        )
+            .into_response();
+    }
+    let envelope: knock::Envelope = match serde_json::from_slice(&body) {
+        Ok(e) => e,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("invalid envelope: {e}")})),
+            )
+                .into_response();
+        }
+    };
+    match state.knock.send(&auth_ctx.principal(), &envelope).await {
+        Ok(receipt) => Json(json!(receipt)).into_response(),
+        Err(e) => (
+            StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(json!({"error": e.to_string(), "kind": e.kind()})),
+        )
+            .into_response(),
+    }
 }

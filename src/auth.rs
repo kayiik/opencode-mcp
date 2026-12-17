@@ -15,6 +15,20 @@ use crate::util::{ct_eq, now_secs, sha256_hex};
 pub const SCOPE_USE: &str = "opencode.use";
 pub const SCOPE_ADMIN: &str = "opencode.admin";
 pub const ADMIN_TOOLS: &[&str] = &["add_server", "update_server", "remove_server"];
+pub const SCOPE_KNOCK_SEND: &str = "knock.send";
+pub const SCOPE_KNOCK_ADMIN: &str = "knock.admin";
+pub const SCOPE_OPENBOT: &str = "openbot";
+pub const SCOPE_OPENBOT_ADMIN: &str = "openbot.admin";
+/// Any of these scopes may reach /mcp on the single surface; per-tool
+/// checks then enforce the module scope a tool actually needs.
+pub const SURFACE_SCOPES: &[&str] = &[
+    SCOPE_USE,
+    SCOPE_ADMIN,
+    SCOPE_KNOCK_SEND,
+    SCOPE_KNOCK_ADMIN,
+    SCOPE_OPENBOT,
+    SCOPE_OPENBOT_ADMIN,
+];
 
 #[derive(Debug, Clone)]
 pub struct AuthContext {
@@ -26,14 +40,27 @@ pub struct AuthContext {
 
 impl AuthContext {
     pub fn has(&self, scope: &str) -> bool {
-        self.scopes.iter().any(|s| s == scope)
-            || (scope == SCOPE_USE && self.scopes.iter().any(|s| s == SCOPE_ADMIN))
+        if self.scopes.iter().any(|s| s == scope) {
+            return true;
+        }
+        // Module admin implies the module's use scope, never another module's.
+        let admin_of = match scope {
+            SCOPE_USE => Some(SCOPE_ADMIN),
+            SCOPE_KNOCK_SEND => Some(SCOPE_KNOCK_ADMIN),
+            SCOPE_OPENBOT => Some(SCOPE_OPENBOT_ADMIN),
+            _ => None,
+        };
+        admin_of.is_some_and(|admin| self.scopes.iter().any(|s| s == admin))
+    }
+    /// Stable identity a subscriber label is bound to.
+    pub fn principal(&self) -> String {
+        format!("{}|{}", self.issuer, self.subject)
     }
     pub fn dev() -> Self {
         AuthContext {
             subject: "dev".into(),
             client_id: None,
-            scopes: vec![SCOPE_USE.into(), SCOPE_ADMIN.into()],
+            scopes: SURFACE_SCOPES.iter().map(|s| s.to_string()).collect(),
             issuer: "dev".into(),
         }
     }

@@ -14,10 +14,17 @@ path = "src/main.rs"
 name = "opencode_mcp"
 path = "src/lib.rs"
 
+[features]
+# Prototype modules for the single-MCP-surface design. Off by default so the
+# shipped opencode-only surface is unchanged; enable per deployment.
+knock = ["dep:hmac"]
+openbot = []
+
 [dependencies]
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22"
+hmac = { version = "0.12", optional = true }
 http = "1"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 rand = "0.9"
@@ -28,7 +35,7 @@ schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "net", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "net", "sync", "process", "io-util"] }
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

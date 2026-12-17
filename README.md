@@ -46,6 +46,11 @@ instructions in the assignment text (see `skills/opencode-delegation/`).
   provisioned machine clients (`client_credentials`) and static bearer keys
   for unattended/local use. Scopes: `opencode.use`, `opencode.admin`,
   enforced server-side.
+- **Prototype modules** (feature-gated off by default): `knock` — wake
+  delivery to named subscribers (signed webhook + ChatGPT MCP Events;
+  Muse/Gadget backend is a labelled stub pending credential-model
+  verification) and `openbot` — scaffold for merging the OpenBot MCP
+  facade into this binary. See `docs/single-mcp-prototype.md`.
 - **Small**: single static binary, SQLite, no Redis/Postgres/broker, pooled
   HTTP client, no background polling, no persistent upstream connections.
 

@@ -133,6 +133,13 @@ impl Db {
         Ok(db)
     }
 
+    /// Shared connection for feature-gated modules (knock) that own their
+    /// own tables in the same SQLite file.
+    #[cfg(feature = "knock")]
+    pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap()
+    }
+
     // ---- servers ----
     pub fn list_servers(&self) -> anyhow::Result<Vec<ServerRecord>> {
         let conn = self.conn.lock().unwrap();
