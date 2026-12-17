@@ -266,7 +266,12 @@ it has not been run.
    `correlation_id` `dot-wake-test-1`, a self-describing `from`/`reply`
    envelope, and a benign message.
 7. Record the outcome against the signatures below. Clean up only if
-   Abdul decides the test subscription should not stay.
+   Abdul decides the test subscription should not stay. (End state
+   beyond this test: once the merged surface is deployed in place
+   and parity is proven, retire the other MCP surfaces from infra,
+   de-register the redundant Muse connector and ChatGPT plugins, and
+   verify no client still calls retired hosts — checklist in
+   single-mcp-prototype.md, Migration. Nothing retired now.)
 
 ### Success signatures
 

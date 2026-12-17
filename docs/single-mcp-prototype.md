@@ -268,6 +268,35 @@ that needs a parallel surface kept pristine.
   `knock.message` after rescan. The tunnel path remains only a
   disposable fallback.
 
+### End state: retire the other surfaces (Abdul, 2026-12-16)
+
+Once the merged surface is deployed in place and parity is proven,
+the end state is **one** MCP surface everywhere — not two endpoints
+kept alive out of habit. Retirement checklist, in this order
+(nothing is retired now; this is the recorded end state):
+
+1. **Parity proof** on the survivor endpoint against the live hosts:
+   every tool/event the retired surfaces served answers equivalently
+   through the merged surface, scopes and ownership rules included.
+2. **Clients re-registered/rescanned on the survivor:** MuseX's
+   connector and Dot's ChatGPT plugin point at the survivor and see
+   the full namespaced tool set + `events` capability after rescan;
+   Dot's `knock.message` subscription (label `dot`) lives on the
+   survivor.
+3. **Infra retirement** of the other MCP surfaces: stacks removed,
+   DNS/Apache/TLS for retired hosts removed, Authentik apps for
+   retired surfaces removed. The survivor's subdomain and Authentik
+   app — the ones that stood through the in-place upgrade — remain
+   the only ones.
+4. **Connector/plugin de-registration:** in Muse, de-register the
+   redundant connector — one of `custom.opencode-mcp` /
+   `custom.openbot-mcp` goes, the survivor is re-pointed/renamed as
+   the single surface. In ChatGPT, de-register the redundant MCP
+   plugins on Dot's side; she keeps one.
+5. **Verify no client still calls retired hosts:** check survivor
+   and edge/Authentik logs for traffic to retired hostnames and
+   retired client registrations; only then is retirement done.
+
 ## Scopes
 
 Per-module, no cross-module implication: `opencode.use`/`opencode.admin`,
