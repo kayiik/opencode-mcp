@@ -413,6 +413,111 @@ registers label `dot`, subscribes, confirms active — only then the
 single test knock `dot-wake-test-1`. PR #13 stays draft/unmerged;
 label `dot` is not pre-registered; no live knock sent.
 
+### Round-2 trace (2026-12-17): H1 confirmed at the request stage
+
+The fixed image deployed (ops-infra#601 merged, Komodo redeploy OK)
+and the live challenge was verified on **all** initial 401 paths —
+`POST /mcp` without a token, `GET /mcp`, and an invalid-token request
+all return `scope="opencode.use knock.send"`. Abdul reconnected in
+ChatGPT (~20:39 UTC, fresh Primary grant) — grant still lists only
+`opencode.use`, knock tools still hidden.
+
+**Decisive evidence (Abdul's screenshot):** the facade consent page
+during that reconnect read "ChatGPT is requesting access with scopes:
+`opencode.use`" — only `opencode.use`. **H1 is CONFIRMED for the
+request stage:** ChatGPT did not request `knock.send` even with the
+fixed challenge live. The break is upstream of Authentik and of the
+facade grant logic; H2/H3 remain untested, not refuted — they only
+become reachable once a request actually includes `knock.send`.
+
+**Why ChatGPT requests only `opencode.use`:** the scope set is
+captured when the ChatGPT *app* is created / first connected, and is
+stored on the app; a reconnect re-authorizes with the stored set.
+Sources: Filmo's ChatGPT connector docs (verified 2026-10-09 against
+OpenAI's connector documentation) state ChatGPT "reads `scope` from
+the 401 challenge when present; otherwise it uses `scopes_supported`
+of the resource metadata" and, on changing scopes: "To change the
+scopes later, remove the connector and add it again." The timecockpit
+ChatGPT setup guide shows the app draft's *Advanced OAuth settings*
+exposing the discovered scope selection for editing. OpenAI staff in
+the developer community describe the client discovering required
+scopes from the `WWW-Authenticate` header during the initial
+handshake. Abdul's app was created while the challenge still named
+only `opencode.use`, and every later attempt was a reconnect of that
+same app — so the stored set never changed. (Round-1's
+delete+recreate would also have failed: the challenge was still
+wrong then. That no longer holds.)
+
+**Claims path (code-traced, for when H2/H3 become reachable):** the
+facade evaluates claims from the upstream **access-token JWT only**
+(`validate_issuer_jwt(access_token)` in the callback); the token
+response's `id_token` is never read and userinfo is never called, and
+ID-token-shaped JWTs are rejected as access tokens. The facade
+forwards its configured upstream scopes to Authentik verbatim.
+Authentik semantics (goauthentik.io, Provider property mappings):
+scope-mapping claims are always available at userinfo; they are
+included in the ID token **and** the access token only when the
+provider's *Include claims in id_token* is enabled (default: on);
+a mapping fires only when its scope is requested upstream and the
+mapping is assigned to the provider. So for Authentik the
+claims-in-id_token-only state is unreachable (both tokens or
+neither), and the facade's access-token reading is sound — provided
+the provider toggle is on and the mapping expression emits.
+
+**Fixture (this branch):** `oauth_facade_knock_scope_matrix` in
+`tests/integration.rs` drives the full downstream authorize →
+consent → upstream → callback → token handoff against a mock IdP
+whose token response is shaped per case (the static-key probe never
+exercised this path). Results: (A) requested + `knock_send=true` in
+access token → granted; (B) requested + boolean absent, scope string
+echoing `knock.send` → NOT granted (the live Dot symptom reproduced
+in-fixture, at the grant stage); (C) `knock_send=false` → NOT
+granted; (D) entitled but not requested → NOT granted; (E) claim only
+in `id_token` → NOT granted (documents the access-token-only boundary
+above); (F) no boolean claims at all → scope-string passthrough
+grants (pre-existing generic-IdP fallback, pinned so it cannot
+change silently). **No facade bug exposed; no entitlement check
+weakened.** Granting from the scope string alone when booleans exist
+would be wrong: with Authentik the booleans *are* the entitlement
+proof, and the scope string merely echoes what was requested
+upstream — case B is exactly the requested-but-not-entitled shape.
+
+**Observability (this branch):** the callback now logs one
+`oauth_grant` info line per authorization — downstream requested
+scopes, upstream scope-string scopes, each entitlement claim as
+true/false/absent, derived entitled scopes, granted scopes. Scope
+names and flags only: no subject, no tokens, no other claim values
+(unit-tested, including a subject-leak guard).
+
+**Server-side alternative, assessed:** the facade could treat a
+downstream request as also requesting `knock.send` on knock builds
+(server-configured default requested scopes, expanded at `/authorize`
+so the consent page lists it and the user approves it knowingly;
+entitlement still claims-gated). It is legitimate — default scopes
+are a normal authorization-server pattern, and consent visibility is
+preserved — but it is still a workaround for a client-side stored
+config, and it widens every `opencode.use`-only client's token
+beyond what the client asked for. **Recommendation: the supported
+path first** — edit the app's OAuth scopes in ChatGPT if the UI
+exposes them, else delete + recreate the app *now* (fresh discovery
+against the fixed challenge + PRM). The server-side default is the
+fallback only if a recreated app still captures `opencode.use` alone.
+
+**Smallest diagnostics, in order:**
+1. (Done) Facade consent page during an authorize = the downstream
+   requested scopes, verbatim. Screenshot proved H1.
+2. ChatGPT app edit/recreate, then read the consent page on the next
+   authorize: listing `opencode.use knock.send` proves the request
+   stage is fixed — no server change needed to learn this.
+3. Only if the request includes `knock.send` but the grant does not:
+   the new `oauth_grant` log line (after the next approved deploy)
+   separates H2 (knock_send absent/false in the upstream token →
+   Authentik mapping/toggle/expression) from H3 (flag present but
+   dropped — contradicted by fixture case A, would indicate a live
+   build/config difference). Read-only Authentik check in parallel:
+   provider *Include claims in id_token* toggle, Knock send mapping
+   scope name and expression test for Abdul's user.
+
 ops-infra PR xibodev/ops-infra#599 (open, unmerged) pins that digest in
 `stacks/opencode-mcp/compose.yaml` + `release.json`, adds
 `OPENCODE_MCP_UPSTREAM_SCOPES="openid opencode.use opencode.admin knock.send offline_access"`,

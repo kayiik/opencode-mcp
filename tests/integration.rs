@@ -709,6 +709,37 @@ struct MockIdp {
     issuer: String,
     private_pem: String,
     jwk: Value,
+    /// Patch merged over the default access-token claims per flow (keys
+    /// replace; a "__remove" array lists keys to delete). Lets a test shape
+    /// the upstream token exactly like a real IdP variant would.
+    claims_patch: Mutex<Option<Value>>,
+    /// When set, the token response also carries an `id_token` whose claims
+    /// are the default claims merged with this patch.
+    id_token_patch: Mutex<Option<Value>>,
+}
+
+#[cfg(feature = "knock")]
+impl MockIdp {
+    fn set_claims_patch(&self, patch: Option<Value>) {
+        *self.claims_patch.lock().unwrap() = patch;
+    }
+    fn set_id_token_patch(&self, patch: Option<Value>) {
+        *self.id_token_patch.lock().unwrap() = patch;
+    }
+}
+
+fn merge_claims(base: &mut Value, patch: &Value) {
+    let obj = base.as_object_mut().unwrap();
+    if let Some(remove) = patch.get("__remove").and_then(|v| v.as_array()) {
+        for k in remove.iter().filter_map(|v| v.as_str()) {
+            obj.remove(k);
+        }
+    }
+    for (k, v) in patch.as_object().unwrap() {
+        if k != "__remove" {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
 }
 
 async fn spawn_mock_idp() -> (String, Arc<MockIdp>) {
@@ -732,6 +763,8 @@ async fn spawn_mock_idp() -> (String, Arc<MockIdp>) {
         issuer: issuer.clone(),
         private_pem,
         jwk,
+        claims_patch: Mutex::new(None),
+        id_token_patch: Mutex::new(None),
     });
     let app = Router::new()
         .route(
@@ -775,22 +808,35 @@ async fn spawn_mock_idp() -> (String, Arc<MockIdp>) {
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap()
                         .as_secs() as i64;
-                    let claims = json!({
+                    let mut claims = json!({
                         "iss": idp.issuer, "sub": "user-42", "aud": "opencode-mcp",
                         "exp": now + 600, "iat": now,
                         "scope": "openid opencode.use opencode.admin offline_access",
                         "opencode_use": true, "opencode_admin": false,
                     });
-                    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
-                    header.kid = Some("test-key-1".into());
-                    let token = jsonwebtoken::encode(
-                        &header,
-                        &claims,
-                        &jsonwebtoken::EncodingKey::from_rsa_pem(idp.private_pem.as_bytes())
-                            .unwrap(),
-                    )
-                    .unwrap();
-                    Json(json!({"access_token": token, "token_type": "Bearer", "expires_in": 600}))
+                    if let Some(patch) = idp.claims_patch.lock().unwrap().clone() {
+                        merge_claims(&mut claims, &patch);
+                    }
+                    let sign = |claims: &Value| {
+                        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+                        header.kid = Some("test-key-1".into());
+                        jsonwebtoken::encode(
+                            &header,
+                            claims,
+                            &jsonwebtoken::EncodingKey::from_rsa_pem(idp.private_pem.as_bytes())
+                                .unwrap(),
+                        )
+                        .unwrap()
+                    };
+                    let token = sign(&claims);
+                    let mut body =
+                        json!({"access_token": token, "token_type": "Bearer", "expires_in": 600});
+                    if let Some(patch) = idp.id_token_patch.lock().unwrap().clone() {
+                        let mut id_claims = claims.clone();
+                        merge_claims(&mut id_claims, &patch);
+                        body["id_token"] = json!(sign(&id_claims));
+                    }
+                    Json(body)
                 },
             ),
         )
@@ -1055,6 +1101,241 @@ async fn oauth_facade_full_flow() {
         .await
         .unwrap();
     assert_eq!(resp.status().as_u16(), 401);
+}
+
+/// Drive one complete downstream authorize -> consent -> upstream ->
+/// callback -> token flow and return the downstream token response body.
+/// `requested_scope` is the downstream `scope` parameter ("" = omitted).
+#[cfg(feature = "knock")]
+async fn run_full_oauth_flow(
+    client: &reqwest::Client,
+    base: &str,
+    client_id: &str,
+    requested_scope: &str,
+) -> Value {
+    let verifier = "test-verifier-0123456789-abcdefghijklmnopqrstuvwxyz";
+    let challenge = {
+        use base64::Engine;
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(verifier.as_bytes());
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(h.finalize())
+    };
+    let scope_param = if requested_scope.is_empty() {
+        String::new()
+    } else {
+        format!("&scope={}", requested_scope.replace(' ', "%20"))
+    };
+    let resp = client
+        .get(format!(
+            "{base}/authorize?response_type=code&client_id={client_id}&redirect_uri=http://localhost:8123/callback&state=xyz{scope_param}&code_challenge={challenge}&code_challenge_method=S256"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let html = resp.text().await.unwrap();
+    let pending_id = extract_hidden(&html, "pending_id");
+    let csrf = extract_hidden(&html, "csrf");
+    // The consent page lists exactly the scopes the downstream client
+    // requested — the H1 diagnostic surface.
+    for scope in requested_scope.split_whitespace() {
+        assert!(
+            html.contains(scope),
+            "consent page should list requested scope {scope}: {html}"
+        );
+    }
+    let resp = client
+        .post(format!("{base}/authorize/consent"))
+        .form(&[
+            ("pending_id", pending_id.as_str()),
+            ("csrf", csrf.as_str()),
+            ("decision", "approve"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 303);
+    let upstream = resp
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let resp = client.get(&upstream).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 303);
+    let callback = resp
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let resp = client.get(&callback).send().await.unwrap();
+    if resp.status().as_u16() != 303 {
+        // Grant produced no code (e.g. empty grant -> access_denied redirect
+        // to the client). Return a marker body so callers can assert on it.
+        return json!({"error_redirect": callback, "status": resp.status().as_u16()});
+    }
+    let client_redirect = resp
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    if !client_redirect.contains("code=") {
+        return json!({"error_redirect": client_redirect});
+    }
+    let code = client_redirect
+        .split("code=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
+    let resp = client
+        .post(format!("{base}/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", "http://localhost:8123/callback"),
+            ("client_id", client_id),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+    resp.json().await.unwrap()
+}
+
+/// Round-2 fixture (Dot knock.send trace): the full OAuth handoff, which
+/// the static-key probe never exercises. Each case shapes the upstream
+/// token response the way a real IdP variant would and asserts the
+/// downstream grant. Cases run sequentially against one server + one
+/// mock IdP whose claims patch is swapped between flows.
+#[cfg(feature = "knock")]
+#[tokio::test]
+async fn oauth_facade_knock_scope_matrix() {
+    let (issuer, idp) = spawn_mock_idp().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let dir = std::env::temp_dir().join(format!("ocmcp-test-{}", rand_suffix()));
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    let config = Config {
+        base_url: base.clone(),
+        resource_url: format!("{base}/mcp"),
+        data_dir: dir.join("data"),
+        auth_disabled: false,
+        upstream_issuer: Some(issuer),
+        upstream_client_id: Some("opencode-mcp".into()),
+        allowed_hosts: vec!["127.0.0.1".into(), "localhost".into()],
+        ..Config::default()
+    };
+    let state = AppState::new(config).unwrap();
+    tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let resp = client
+        .post(format!("{base}/register"))
+        .json(&json!({"client_name": "cli", "redirect_uris": ["http://localhost:8123/callback"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 201);
+    let client_id = resp.json::<Value>().await.unwrap()["client_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let granted_scopes = |tokens: &Value| -> Vec<String> {
+        tokens["scope"]
+            .as_str()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect()
+    };
+
+    // A. Positive: requested incl. knock.send, upstream access token
+    // carries knock_send=true -> knock.send granted.
+    idp.set_claims_patch(Some(json!({
+        "scope": "openid opencode.use knock.send offline_access",
+        "knock_send": true,
+    })));
+    let tokens = run_full_oauth_flow(&client, &base, &client_id, "opencode.use knock.send").await;
+    let granted = granted_scopes(&tokens);
+    assert!(granted.iter().any(|s| s == "knock.send"), "{granted:?}");
+    assert!(granted.iter().any(|s| s == "opencode.use"), "{granted:?}");
+
+    // B. Missing claim: booleans present (opencode_use) but knock_send
+    // absent, scope string still echoes knock.send -> NOT granted. This
+    // is the live Dot symptom reproduced in-fixture.
+    idp.set_claims_patch(Some(json!({
+        "scope": "openid opencode.use knock.send offline_access",
+        "__remove": ["knock_send"],
+    })));
+    let tokens = run_full_oauth_flow(&client, &base, &client_id, "opencode.use knock.send").await;
+    let granted = granted_scopes(&tokens);
+    assert!(!granted.iter().any(|s| s == "knock.send"), "{granted:?}");
+    assert!(granted.iter().any(|s| s == "opencode.use"), "{granted:?}");
+
+    // C. Claim explicitly false -> NOT granted.
+    idp.set_claims_patch(Some(json!({
+        "scope": "openid opencode.use knock.send offline_access",
+        "knock_send": false,
+    })));
+    let tokens = run_full_oauth_flow(&client, &base, &client_id, "opencode.use knock.send").await;
+    let granted = granted_scopes(&tokens);
+    assert!(!granted.iter().any(|s| s == "knock.send"), "{granted:?}");
+
+    // D. Entitled but not requested downstream -> NOT granted.
+    idp.set_claims_patch(Some(json!({
+        "scope": "openid opencode.use knock.send offline_access",
+        "knock_send": true,
+    })));
+    let tokens = run_full_oauth_flow(&client, &base, &client_id, "opencode.use").await;
+    let granted = granted_scopes(&tokens);
+    assert!(!granted.iter().any(|s| s == "knock.send"), "{granted:?}");
+    assert!(granted.iter().any(|s| s == "opencode.use"), "{granted:?}");
+
+    // E. Claims only in the id_token, access token has booleans for
+    // opencode but no knock_send -> NOT granted. The facade evaluates the
+    // upstream access token only, by design; per Authentik semantics this
+    // state is unreachable (scope-mapping claims land in both tokens or
+    // neither — userinfo only), so this documents the boundary, and the
+    // observability line distinguishes it live.
+    idp.set_claims_patch(Some(json!({
+        "scope": "openid opencode.use knock.send offline_access",
+        "__remove": ["knock_send"],
+    })));
+    idp.set_id_token_patch(Some(json!({"knock_send": true})));
+    let tokens = run_full_oauth_flow(&client, &base, &client_id, "opencode.use knock.send").await;
+    let granted = granted_scopes(&tokens);
+    assert!(!granted.iter().any(|s| s == "knock.send"), "{granted:?}");
+    idp.set_id_token_patch(None);
+
+    // F. No boolean entitlement claims at all (generic IdP without scope
+    // mappings): the scope string passes through, so an upstream-granted
+    // knock.send in the scope string IS granted. Pre-existing fallback —
+    // with Authentik, the boolean mappings are the entitlement proof and
+    // cases B/C govern; this case pins the fallback so it cannot change
+    // silently.
+    idp.set_claims_patch(Some(json!({
+        "scope": "openid opencode.use knock.send offline_access",
+        "__remove": ["opencode_use", "opencode_admin", "knock_send"],
+    })));
+    let tokens = run_full_oauth_flow(&client, &base, &client_id, "opencode.use knock.send").await;
+    let granted = granted_scopes(&tokens);
+    assert!(granted.iter().any(|s| s == "knock.send"), "{granted:?}");
+
+    idp.set_claims_patch(None);
 }
 
 fn extract_hidden(html: &str, name: &str) -> String {

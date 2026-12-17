@@ -13,8 +13,8 @@ use crate::AppState;
 #[cfg(any(feature = "muse", test))]
 use crate::auth::SCOPE_MUSE_CHAT;
 use crate::auth::{
-    SCOPE_ADMIN, SCOPE_APPROVALS_ANSWER, SCOPE_KNOCK_ADMIN, SCOPE_KNOCK_SEND, SCOPE_OPENBOT,
-    SCOPE_OPENBOT_ADMIN, SCOPE_USE, issue_downstream_token, validate_issuer_jwt,
+    Claims, SCOPE_ADMIN, SCOPE_APPROVALS_ANSWER, SCOPE_KNOCK_ADMIN, SCOPE_KNOCK_SEND,
+    SCOPE_OPENBOT, SCOPE_OPENBOT_ADMIN, SCOPE_USE, issue_downstream_token, validate_issuer_jwt,
 };
 use crate::config::TrustedIssuer;
 use crate::db::{AuthCode, OAuthClient, PendingAuth, RefreshToken};
@@ -557,6 +557,13 @@ pub async fn callback(
     // knock.send must not also grant opencode.use, and approvals.answer
     // is never granted unless explicitly requested (see grant_scopes).
     let granted = grant_scopes(&pending.requested_scopes, &claims.scopes());
+    // Scope-level observability for grant diagnosis (round-2 trace): scope
+    // names and boolean present/absent flags only — never the subject,
+    // token material, or claim values beyond those flags.
+    tracing::info!(
+        "{}",
+        grant_log_line(&pending.requested_scopes, &claims, &granted)
+    );
     if granted.is_empty() {
         return redirect_with_error(&pending, "access_denied");
     }
@@ -587,6 +594,42 @@ pub async fn callback(
         url.push_str(&format!("&state={}", urlencoding(s)));
     }
     Redirect::to(&url).into_response()
+}
+
+/// One-line, scope-only record of an authorization decision: downstream
+/// requested scopes, the upstream token's scope-string scopes, which
+/// boolean entitlement claims were present (and true/false), the derived
+/// entitled scopes, and the granted scopes. Contains no subject, no token
+/// material, and no claim values other than the boolean flags — safe to
+/// log at info level for grant-path diagnosis.
+pub fn grant_log_line(requested: &[String], claims: &Claims, granted: &[String]) -> String {
+    let mut upstream_scope: Vec<String> = Vec::new();
+    if let Some(s) = &claims.scope {
+        upstream_scope.extend(s.split_whitespace().map(|x| x.to_string()));
+    }
+    if let Some(serde_json::Value::Array(a)) = &claims.scp {
+        upstream_scope.extend(a.iter().filter_map(|v| v.as_str().map(|x| x.to_string())));
+    }
+    let flag = |v: Option<bool>| match v {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "absent",
+    };
+    format!(
+        "oauth_grant requested=[{}] upstream_scope=[{}] entitlement_claims={{opencode_use:{} opencode_admin:{} knock_send:{} knock_admin:{} openbot:{} openbot_admin:{} muse_chat:{} approvals_answer:{}}} entitled=[{}] granted=[{}]",
+        requested.join(" "),
+        upstream_scope.join(" "),
+        flag(claims.opencode_use),
+        flag(claims.opencode_admin),
+        flag(claims.knock_send),
+        flag(claims.knock_admin),
+        flag(claims.openbot),
+        flag(claims.openbot_admin),
+        flag(claims.muse_chat),
+        flag(claims.approvals_answer),
+        claims.scopes().join(" "),
+        granted.join(" "),
+    )
 }
 
 fn redirect_with_error(pending: &PendingAuth, error: &str) -> Response {
@@ -925,5 +968,48 @@ mod tests {
             &strings(&[SCOPE_MUSE_CHAT, SCOPE_APPROVALS_ANSWER]),
         );
         assert_eq!(granted, strings(&[SCOPE_MUSE_CHAT]));
+    }
+
+    fn claims_from(v: Value) -> Claims {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn grant_log_line_records_scopes_and_flags_only() {
+        // Positive case: knock_send boolean present and true.
+        let claims = claims_from(json!({
+            "iss": "https://idp.example", "sub": "user-42-secret-subject",
+            "scope": "openid opencode.use knock.send offline_access",
+            "opencode_use": true, "opencode_admin": false, "knock_send": true,
+        }));
+        let line = grant_log_line(
+            &strings(&[SCOPE_USE, SCOPE_KNOCK_SEND]),
+            &claims,
+            &strings(&[SCOPE_USE, SCOPE_KNOCK_SEND]),
+        );
+        assert!(
+            line.contains("requested=[opencode.use knock.send]"),
+            "{line}"
+        );
+        assert!(line.contains("knock_send:true"), "{line}");
+        assert!(line.contains("opencode_admin:false"), "{line}");
+        assert!(line.contains("knock_admin:absent"), "{line}");
+        assert!(line.contains("granted=[opencode.use knock.send]"), "{line}");
+        // Privacy guard: no subject or other claim values leak into the line.
+        assert!(!line.contains("user-42-secret-subject"), "{line}");
+
+        // Missing-claim case: booleans present, knock_send absent.
+        let claims = claims_from(json!({
+            "iss": "https://idp.example", "sub": "user-42",
+            "scope": "openid opencode.use knock.send offline_access",
+            "opencode_use": true, "opencode_admin": false,
+        }));
+        let line = grant_log_line(
+            &strings(&[SCOPE_USE, SCOPE_KNOCK_SEND]),
+            &claims,
+            &strings(&[SCOPE_USE]),
+        );
+        assert!(line.contains("knock_send:absent"), "{line}");
+        assert!(line.contains("granted=[opencode.use]"), "{line}");
     }
 }
