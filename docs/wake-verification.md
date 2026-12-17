@@ -385,6 +385,34 @@ Probe verified before push: `capabilities.events`, `knock.send` /
 `knock.list_subscribers` tools, `knock.message` in `events/list` for
 an owned label; pull by digest verified in the workflow.
 
+### Fix publish outcome (2026-12-17): challenge-scope fix image
+
+Abdul approved publishing + redeploying the fixed image through the
+same one-off path. The `52cedb4` challenge-scope fix (initial 401
+challenge advertises `opencode.use knock.send` on knock builds; see
+the refuted-claim row above) was published by the branch-gated
+prototype job, run 50144519950, after PR #13 CI went green on
+`52cedb4`:
+
+`ghcr.io/kayiik/opencode-mcp:prototype-knock-52cedb4e568f39c5bfd1f5e7d617d540fecdf4a9@sha256:185a8d02608e25a4f16b1144791ab3755893955cbc596be01ad22e30f2282b02`
+
+Probe: the workflow's image probe passed again (`capabilities.events`,
+knock tools, `knock.message` in `events/list`, pull by digest), and a
+local probe of the same commit confirmed the unauthenticated 401
+`WWW-Authenticate` challenge now reads, verbatim,
+`scope="opencode.use knock.send"`, with `capabilities.events` present
+and `knock.send`/`knock.list_subscribers` in `tools/list`.
+
+ops-infra PR xibodev/ops-infra#601 (open, unmerged) pins this digest
+(compose.yaml + release.json + regenerated Atlas); rollback is the
+previous live prototype digest
+`ghcr.io/kayiik/opencode-mcp:prototype-knock-d0c10103689d7be5f32e25ce308cb16d90147989@sha256:b8ecbe053f55ee9d2fa99070ba0e9c9cb02de6900fe8c5c48a52516812b81c8c`.
+Remaining: merge #601, Komodo `deploy-opencode-mcp`, ChatGPT rescan,
+Dot reconnects once and checks the grant for `knock.send`, then
+registers label `dot`, subscribes, confirms active — only then the
+single test knock `dot-wake-test-1`. PR #13 stays draft/unmerged;
+label `dot` is not pre-registered; no live knock sent.
+
 ops-infra PR xibodev/ops-infra#599 (open, unmerged) pins that digest in
 `stacks/opencode-mcp/compose.yaml` + `release.json`, adds
 `OPENCODE_MCP_UPSTREAM_SCOPES="openid opencode.use opencode.admin knock.send offline_access"`,
