@@ -99,6 +99,16 @@ impl AppState {
                 .openbot_policy_path
                 .as_deref()
                 .and_then(openbot::load_policy),
+            store: config.openbot_state_dir.as_ref().and_then(|dir| {
+                match openbot::OpenBotStore::open(&dir.join("receipts.sqlite")) {
+                    Ok(store) => Some(Arc::new(store)),
+                    Err(e) => {
+                        tracing::warn!("openbot state store not opened: {e}");
+                        None
+                    }
+                }
+            }),
+            event_status: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
         let state = Arc::new(AppState {
             jwks: Arc::new(JwksCache::new(http.clone())),

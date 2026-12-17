@@ -457,6 +457,45 @@ pub struct OpenBotChannelTasksParams {
 }
 
 #[cfg(feature = "openbot")]
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct OpenBotSendMessageParams {
+    pub host_id: String,
+    pub agent_id: String,
+    /// Canonical request UUID; reuse the same UUID + inputs on retry
+    /// (receipt replay / dedup, facade semantics).
+    pub request_id: String,
+    pub text: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+#[cfg(feature = "openbot")]
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct OpenBotSendChannelMessageParams {
+    pub host_id: String,
+    pub channel_id: String,
+    /// Canonical request UUID; reuse the same UUID + inputs on retry.
+    pub request_id: String,
+    pub text: String,
+    #[serde(default)]
+    pub recipient_agent_id: Option<String>,
+    #[serde(default)]
+    pub reply_to_message_id: Option<String>,
+    #[serde(default)]
+    pub before_sequence: Option<u64>,
+}
+
+#[cfg(feature = "openbot")]
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct OpenBotReadChannelEventsParams {
+    #[serde(default)]
+    pub after_event_id: i64,
+    /// 1-100, default 40 (facade bound)
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[cfg(feature = "openbot")]
 fn openbot_err(e: crate::openbot::OpenBotError) -> McpError {
     McpError::new(
         ErrorCode::INTERNAL_ERROR,
@@ -1657,6 +1696,82 @@ impl OpenCodeMcp {
             Err(e) => Err(openbot_err(e)),
         }
     }
+
+    #[tool(
+        name = "openbot.send_message",
+        description = "Send one approved instruction to an allowed agent on a pinned host. Supply a unique UUID and reuse it for retries: the receipt is reserved before delivery, replays return the stored receipt, and an uncertain outcome is never automatically repeated. The receipt is not a reply."
+    )]
+    async fn openbot_send_message(
+        &self,
+        Parameters(p): Parameters<OpenBotSendMessageParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        require(&auth_of(&ctx), SCOPE_OPENBOT)?;
+        match self
+            .state
+            .openbot
+            .send_message(
+                &p.host_id,
+                &p.agent_id,
+                &p.request_id,
+                &p.text,
+                p.task_id.as_deref(),
+            )
+            .await
+        {
+            Ok(v) => ok(v),
+            Err(e) => Err(openbot_err(e)),
+        }
+    }
+
+    #[tool(
+        name = "openbot.send_channel_message",
+        description = "Post or reply in an approved active room on a pinned host, through the same receipt/dedup store as openbot.send_message. Use openbot.broadcast_channel_message (operations, later phase) for @everyone."
+    )]
+    async fn openbot_send_channel_message(
+        &self,
+        Parameters(p): Parameters<OpenBotSendChannelMessageParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        require(&auth_of(&ctx), SCOPE_OPENBOT)?;
+        match self
+            .state
+            .openbot
+            .send_channel_message(
+                &p.host_id,
+                &p.channel_id,
+                &p.request_id,
+                &p.text,
+                p.recipient_agent_id.as_deref(),
+                p.reply_to_message_id.as_deref(),
+                p.before_sequence,
+            )
+            .await
+        {
+            Ok(v) => ok(v),
+            Err(e) => Err(openbot_err(e)),
+        }
+    }
+
+    #[tool(
+        name = "openbot.read_channel_events",
+        description = "Return durable OpenBot room changes and per-host subscription health from the ported channel-events feed. Supply nextCursor on the next call; check gap and retrying hosts. Fetch message text with openbot.read_channel. Events may be coalesced."
+    )]
+    async fn openbot_read_channel_events(
+        &self,
+        Parameters(p): Parameters<OpenBotReadChannelEventsParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        require(&auth_of(&ctx), SCOPE_OPENBOT)?;
+        match self
+            .state
+            .openbot
+            .read_channel_events(p.after_event_id, p.limit.unwrap_or(40))
+        {
+            Ok(v) => ok(v),
+            Err(e) => Err(openbot_err(e)),
+        }
+    }
 }
 
 #[cfg(feature = "muse")]
@@ -1915,6 +2030,24 @@ impl ServerHandler for OpenCodeMcp {
         if !auth.has(SCOPE_OPENBOT) {
             tools.retain(|t| !t.name.starts_with("openbot."));
         }
+        #[cfg(feature = "openbot")]
+        {
+            // Facade conditional registration: the send tools exist
+            // only when some pinned host grants them (make_server).
+            let (any_send, any_channel_send) = match &self.state.openbot.policy {
+                Some(policy) => (
+                    policy.hosts.values().any(|h| !h.send_to.is_empty()),
+                    policy.hosts.values().any(|h| !h.channel_send_to.is_empty()),
+                ),
+                None => (false, false),
+            };
+            if !any_send {
+                tools.retain(|t| t.name.as_ref() != "openbot.send_message");
+            }
+            if !any_channel_send {
+                tools.retain(|t| t.name.as_ref() != "openbot.send_channel_message");
+            }
+        }
         if !auth.has(SCOPE_MUSE_CHAT) {
             tools.retain(|t| !t.name.starts_with("muse."));
         }
@@ -1953,16 +2086,31 @@ impl ServerHandler for OpenCodeMcp {
         let has_scope = |scope: &str| auth.has(scope);
         let params = request.params.clone().unwrap_or_else(|| json!({}));
         let admin = auth.has(SCOPE_KNOCK_ADMIN);
+        // Selectable values for ServerFilter event types (phase 2:
+        // pinned OpenBot hosts). Empty without the openbot module,
+        // which leaves those types undiscoverable/unsubscribable.
+        #[cfg(feature = "openbot")]
+        let server_filter_values = self.state.openbot.pinned_host_ids();
+        #[cfg(not(feature = "openbot"))]
+        let server_filter_values: Vec<String> = Vec::new();
         let result = match request.method.as_str() {
-            "events/list" => {
-                self.state
-                    .knock
-                    .events_list(&auth.principal(), admin, &has_scope, &params)
-            }
+            "events/list" => self.state.knock.events_list(
+                &auth.principal(),
+                admin,
+                &has_scope,
+                &params,
+                &server_filter_values,
+            ),
             "events/subscribe" => {
                 self.state
                     .knock
-                    .events_subscribe(&auth.principal(), admin, &has_scope, &params)
+                    .events_subscribe(
+                        &auth.principal(),
+                        admin,
+                        &has_scope,
+                        &params,
+                        &server_filter_values,
+                    )
                     .await
             }
             "events/unsubscribe" => {
