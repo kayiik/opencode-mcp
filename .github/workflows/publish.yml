@@ -21,10 +21,17 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Test
-        run: cargo test --locked
-      - name: Build and probe the image
+      - name: Test (knock feature)
+        run: cargo test --locked --features knock
+      # Main releases always build with knock on (Abdul, option B,
+      # 2026-12-17): image.sh receives FEATURES=knock via IMAGE_FEATURES,
+      # and the knock probe below verifies the shipped image.
+      - name: Build and probe the image (knock on)
+        env:
+          IMAGE_FEATURES: knock
         run: bash scripts/image.sh "ghcr.io/kayiik/opencode-mcp:sha-$GITHUB_SHA"
+      - name: Probe knock tools and MCP Events capability
+        run: bash scripts/probe-knock-image.sh "ghcr.io/kayiik/opencode-mcp:sha-$GITHUB_SHA"
       - name: Publish immutable tag and verify package
         env:
           GH_TOKEN: ${{ github.token }}
@@ -39,6 +46,47 @@ jobs:
           docker push "$image"
           digest="$(docker inspect --format='{{index .RepoDigests 0}}' "$image")"
           echo "published $digest"
+          gh api "users/kayiik/packages/container/opencode-mcp" \
+            --jq '{id, name, visibility}'
+          docker pull "$digest" >/dev/null
+          echo "verified pull by digest: $digest"
+  # One-off prototype publish for the Dot MCP Events live test, approved by
+  # Abdul 2026-12-17 instead of merging PR #13. Only runs from the
+  # prototype branch, only publishes a clearly-labelled prototype tag, and
+  # refuses to overwrite an existing tag. The reviewed-main gate above is
+  # unchanged for normal releases.
+  publish-prototype:
+    if: github.ref == 'refs/heads/prototype/knock-single-mcp' && github.repository == 'kayiik/opencode-mcp'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test (knock feature)
+        run: cargo test --locked --features knock
+      - name: Build knock-enabled prototype image
+        run: |
+          docker build --build-arg FEATURES=knock \
+            -t "ghcr.io/kayiik/opencode-mcp:prototype-knock-$GITHUB_SHA" .
+      - name: Probe knock tools and MCP Events capability
+        run: bash scripts/probe-knock-image.sh "ghcr.io/kayiik/opencode-mcp:prototype-knock-$GITHUB_SHA"
+      - name: Publish immutable prototype tag and verify package
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/kayiik/opencode-mcp:prototype-knock-$GITHUB_SHA"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$image" >/dev/null 2>&1; then
+            echo "refusing to overwrite existing immutable tag $image" >&2
+            exit 1
+          fi
+          docker push "$image"
+          digest="$(docker inspect --format='{{index .RepoDigests 0}}' "$image")"
+          echo "published $digest"
+          echo "### Prototype knock image" >> "$GITHUB_STEP_SUMMARY"
+          echo "$digest" >> "$GITHUB_STEP_SUMMARY"
           gh api "users/kayiik/packages/container/opencode-mcp" \
             --jq '{id, name, visibility}'
           docker pull "$digest" >/dev/null

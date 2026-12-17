@@ -10,12 +10,71 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::AppState;
-use crate::auth::{SCOPE_ADMIN, SCOPE_USE, issue_downstream_token, validate_issuer_jwt};
+#[cfg(any(feature = "muse", test))]
+use crate::auth::SCOPE_MUSE_CHAT;
+use crate::auth::{
+    Claims, SCOPE_ADMIN, SCOPE_APPROVALS_ANSWER, SCOPE_KNOCK_ADMIN, SCOPE_KNOCK_SEND,
+    SCOPE_OPENBOT, SCOPE_OPENBOT_ADMIN, SCOPE_USE, issue_downstream_token, validate_issuer_jwt,
+};
 use crate::config::TrustedIssuer;
 use crate::db::{AuthCode, OAuthClient, PendingAuth, RefreshToken};
 use crate::util::{
     ct_eq, html_escape, now_secs, random_token, redirect_allowed, sha256_b64url, sha256_hex,
 };
+
+/// Scopes the OAuth facade can grant on this build: opencode always,
+/// knock/openbot/muse only when those modules are compiled in. A scope is
+/// granted only when the upstream token is entitled to it (see callback);
+/// advertising it here never grants it by itself. `approvals.answer` is
+/// advertised under feature `muse` so Abdul's client can request it, but
+/// it is granted only on explicit request plus upstream entitlement
+/// (`approvals_answer` boolean claim; see `grant_scopes`).
+fn facade_scopes() -> Vec<&'static str> {
+    #[allow(unused_mut)]
+    let mut scopes = vec![SCOPE_USE, SCOPE_ADMIN];
+    #[cfg(feature = "knock")]
+    scopes.extend([SCOPE_KNOCK_SEND, SCOPE_KNOCK_ADMIN]);
+    #[cfg(feature = "openbot")]
+    scopes.extend([SCOPE_OPENBOT, SCOPE_OPENBOT_ADMIN]);
+    #[cfg(feature = "muse")]
+    scopes.extend([SCOPE_MUSE_CHAT, SCOPE_APPROVALS_ANSWER]);
+    scopes
+}
+
+/// Decide which facade scopes a downstream token carries: requested ∩
+/// entitled (module admin implies its use scope). No scope requested at
+/// all = every entitled scope (previous behaviour) — except
+/// `approvals.answer`, the human-only scope, which is never granted by
+/// omission: Abdul's client must ask for it explicitly, and the upstream
+/// token must be entitled to it.
+fn grant_scopes(requested: &[String], entitled_all: &[String]) -> Vec<String> {
+    let mut granted: Vec<String> = Vec::new();
+    for scope in facade_scopes() {
+        let entitled = entitled_all.iter().any(|s| s == scope)
+            || admin_of(scope).is_some_and(|admin| entitled_all.iter().any(|s| s == admin));
+        let requested = if scope == SCOPE_APPROVALS_ANSWER {
+            requested.iter().any(|s| s == scope)
+        } else {
+            requested.is_empty()
+                || requested.iter().any(|s| s == scope)
+                || admin_of(scope).is_some_and(|admin| requested.iter().any(|s| s == admin))
+        };
+        if entitled && requested {
+            granted.push(scope.to_string());
+        }
+    }
+    granted
+}
+
+/// Module admin scope implying `scope`, if any.
+fn admin_of(scope: &str) -> Option<&'static str> {
+    match scope {
+        SCOPE_USE => Some(SCOPE_ADMIN),
+        SCOPE_KNOCK_SEND => Some(SCOPE_KNOCK_ADMIN),
+        SCOPE_OPENBOT => Some(SCOPE_OPENBOT_ADMIN),
+        _ => None,
+    }
+}
 
 fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
     (
@@ -42,7 +101,7 @@ pub async fn protected_resource_metadata(State(state): State<Arc<AppState>>) -> 
     Json(json!({
         "resource": cfg.resource_url,
         "authorization_servers": authorization_servers,
-        "scopes_supported": [SCOPE_USE, SCOPE_ADMIN],
+        "scopes_supported": facade_scopes(),
         "bearer_methods_supported": ["header"],
         "resource_name": "OpenCode MCP",
     }))
@@ -67,7 +126,7 @@ pub async fn authorization_server_metadata(State(state): State<Arc<AppState>>) -
         "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
-        "scopes_supported": [SCOPE_USE, SCOPE_ADMIN, "openid", "offline_access"],
+        "scopes_supported": facade_scopes().into_iter().chain(["openid", "offline_access"]).collect::<Vec<_>>(),
     }))
     .into_response()
 }
@@ -494,18 +553,17 @@ pub async fn callback(
             return redirect_with_error(&pending, "access_denied");
         }
     };
-    let granted_all = claims.scopes();
-    let mut granted: Vec<String> = Vec::new();
-    for scope in [SCOPE_USE, SCOPE_ADMIN] {
-        let entitled = granted_all.iter().any(|s| s == scope)
-            || (scope == SCOPE_USE && granted_all.iter().any(|s| s == SCOPE_ADMIN));
-        let requested = pending.requested_scopes.is_empty()
-            || pending.requested_scopes.iter().any(|s| s == scope)
-            || scope == SCOPE_USE;
-        if entitled && requested {
-            granted.push(scope.to_string());
-        }
-    }
+    // Requesting a module admin implies its use scope; requesting only
+    // knock.send must not also grant opencode.use, and approvals.answer
+    // is never granted unless explicitly requested (see grant_scopes).
+    let granted = grant_scopes(&pending.requested_scopes, &claims.scopes());
+    // Scope-level observability for grant diagnosis (round-2 trace): scope
+    // names and boolean present/absent flags only — never the subject,
+    // token material, or claim values beyond those flags.
+    tracing::info!(
+        "{}",
+        grant_log_line(&pending.requested_scopes, &claims, &granted)
+    );
     if granted.is_empty() {
         return redirect_with_error(&pending, "access_denied");
     }
@@ -536,6 +594,42 @@ pub async fn callback(
         url.push_str(&format!("&state={}", urlencoding(s)));
     }
     Redirect::to(&url).into_response()
+}
+
+/// One-line, scope-only record of an authorization decision: downstream
+/// requested scopes, the upstream token's scope-string scopes, which
+/// boolean entitlement claims were present (and true/false), the derived
+/// entitled scopes, and the granted scopes. Contains no subject, no token
+/// material, and no claim values other than the boolean flags — safe to
+/// log at info level for grant-path diagnosis.
+pub fn grant_log_line(requested: &[String], claims: &Claims, granted: &[String]) -> String {
+    let mut upstream_scope: Vec<String> = Vec::new();
+    if let Some(s) = &claims.scope {
+        upstream_scope.extend(s.split_whitespace().map(|x| x.to_string()));
+    }
+    if let Some(serde_json::Value::Array(a)) = &claims.scp {
+        upstream_scope.extend(a.iter().filter_map(|v| v.as_str().map(|x| x.to_string())));
+    }
+    let flag = |v: Option<bool>| match v {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "absent",
+    };
+    format!(
+        "oauth_grant requested=[{}] upstream_scope=[{}] entitlement_claims={{opencode_use:{} opencode_admin:{} knock_send:{} knock_admin:{} openbot:{} openbot_admin:{} muse_chat:{} approvals_answer:{}}} entitled=[{}] granted=[{}]",
+        requested.join(" "),
+        upstream_scope.join(" "),
+        flag(claims.opencode_use),
+        flag(claims.opencode_admin),
+        flag(claims.knock_send),
+        flag(claims.knock_admin),
+        flag(claims.openbot),
+        flag(claims.openbot_admin),
+        flag(claims.muse_chat),
+        flag(claims.approvals_answer),
+        claims.scopes().join(" "),
+        granted.join(" "),
+    )
 }
 
 fn redirect_with_error(pending: &PendingAuth, error: &str) -> Response {
@@ -754,11 +848,10 @@ pub async fn token(
                     "unknown machine client",
                 );
             };
-            let allowed: Vec<String> = if machine.scopes.is_empty() {
-                vec![SCOPE_USE.into()]
-            } else {
-                machine.scopes.clone()
-            };
+            // allowed_scopes() strips approvals.answer unless the entry
+            // explicitly opts in ("approvals_answer": true) — agent
+            // machine clients cannot obtain it from the scope list alone.
+            let allowed: Vec<String> = machine.allowed_scopes();
             let requested: Vec<String> = form
                 .scope
                 .clone()
@@ -767,7 +860,13 @@ pub async fn token(
                 .map(|s| s.to_string())
                 .collect();
             let granted: Vec<String> = if requested.is_empty() {
-                allowed.clone()
+                // approvals.answer is never granted by omission, even to
+                // an explicitly opted-in machine client.
+                allowed
+                    .iter()
+                    .filter(|s| s.as_str() != SCOPE_APPROVALS_ANSWER)
+                    .cloned()
+                    .collect()
             } else {
                 requested
                     .iter()
@@ -813,4 +912,104 @@ pub fn urlencoding(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn grant_scopes_no_crossing() {
+        // Agent entitled to knock.send + muse.chat, requesting everything:
+        // approvals.answer and opencode scopes do not cross in.
+        let entitled = strings(&[SCOPE_KNOCK_SEND, SCOPE_MUSE_CHAT]);
+        let requested = strings(&[
+            SCOPE_KNOCK_SEND,
+            SCOPE_MUSE_CHAT,
+            SCOPE_APPROVALS_ANSWER,
+            SCOPE_USE,
+            SCOPE_ADMIN,
+        ]);
+        let granted = grant_scopes(&requested, &entitled);
+        #[cfg(feature = "muse")]
+        assert!(granted.iter().any(|s| s == SCOPE_MUSE_CHAT), "{granted:?}");
+        assert!(
+            !granted.iter().any(|s| s == SCOPE_APPROVALS_ANSWER),
+            "{granted:?}"
+        );
+        assert!(!granted.iter().any(|s| s == SCOPE_USE), "{granted:?}");
+        assert!(!granted.iter().any(|s| s == SCOPE_ADMIN), "{granted:?}");
+    }
+
+    #[cfg(feature = "muse")]
+    #[test]
+    fn approvals_granted_only_on_explicit_request_and_entitlement() {
+        let entitled = strings(&[SCOPE_USE, SCOPE_APPROVALS_ANSWER]);
+        // No scope requested: entitled scopes flow, approvals does not.
+        let granted = grant_scopes(&[], &entitled);
+        assert!(granted.iter().any(|s| s == SCOPE_USE), "{granted:?}");
+        assert!(
+            !granted.iter().any(|s| s == SCOPE_APPROVALS_ANSWER),
+            "{granted:?}"
+        );
+        // Explicit request + entitlement: granted (Abdul's client).
+        let granted = grant_scopes(&strings(&[SCOPE_APPROVALS_ANSWER]), &entitled);
+        assert_eq!(granted, strings(&[SCOPE_APPROVALS_ANSWER]));
+        // Explicit request without entitlement: not granted.
+        let granted = grant_scopes(&strings(&[SCOPE_APPROVALS_ANSWER]), &strings(&[SCOPE_USE]));
+        assert!(granted.is_empty(), "{granted:?}");
+        // muse.chat follows the normal pattern (entitled + requested).
+        let granted = grant_scopes(
+            &strings(&[SCOPE_MUSE_CHAT]),
+            &strings(&[SCOPE_MUSE_CHAT, SCOPE_APPROVALS_ANSWER]),
+        );
+        assert_eq!(granted, strings(&[SCOPE_MUSE_CHAT]));
+    }
+
+    fn claims_from(v: Value) -> Claims {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn grant_log_line_records_scopes_and_flags_only() {
+        // Positive case: knock_send boolean present and true.
+        let claims = claims_from(json!({
+            "iss": "https://idp.example", "sub": "user-42-secret-subject",
+            "scope": "openid opencode.use knock.send offline_access",
+            "opencode_use": true, "opencode_admin": false, "knock_send": true,
+        }));
+        let line = grant_log_line(
+            &strings(&[SCOPE_USE, SCOPE_KNOCK_SEND]),
+            &claims,
+            &strings(&[SCOPE_USE, SCOPE_KNOCK_SEND]),
+        );
+        assert!(
+            line.contains("requested=[opencode.use knock.send]"),
+            "{line}"
+        );
+        assert!(line.contains("knock_send:true"), "{line}");
+        assert!(line.contains("opencode_admin:false"), "{line}");
+        assert!(line.contains("knock_admin:absent"), "{line}");
+        assert!(line.contains("granted=[opencode.use knock.send]"), "{line}");
+        // Privacy guard: no subject or other claim values leak into the line.
+        assert!(!line.contains("user-42-secret-subject"), "{line}");
+
+        // Missing-claim case: booleans present, knock_send absent.
+        let claims = claims_from(json!({
+            "iss": "https://idp.example", "sub": "user-42",
+            "scope": "openid opencode.use knock.send offline_access",
+            "opencode_use": true, "opencode_admin": false,
+        }));
+        let line = grant_log_line(
+            &strings(&[SCOPE_USE, SCOPE_KNOCK_SEND]),
+            &claims,
+            &strings(&[SCOPE_USE]),
+        );
+        assert!(line.contains("knock_send:absent"), "{line}");
+        assert!(line.contains("granted=[opencode.use]"), "{line}");
+    }
 }

@@ -6,9 +6,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends musl-tools pkg-
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+# Optional Cargo features for prototype image variants (e.g. FEATURES=knock).
+# Empty (default) builds the shipped opencode-only surface.
+ARG FEATURES=""
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked --target x86_64-unknown-linux-musl \
+    if [ -n "$FEATURES" ]; then \
+      cargo build --release --locked --target x86_64-unknown-linux-musl --features "$FEATURES"; \
+    else \
+      cargo build --release --locked --target x86_64-unknown-linux-musl; \
+    fi \
     && cp target/x86_64-unknown-linux-musl/release/opencode-mcp /opencode-mcp
 
 FROM gcr.io/distroless/static-debian12:nonroot

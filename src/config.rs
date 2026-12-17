@@ -35,6 +35,14 @@ pub struct Config {
     pub request_timeout_secs: u64,
     pub connect_timeout_secs: u64,
     pub signing_key_file: Option<PathBuf>,
+    // knock module (feature "knock")
+    pub knock_rate_per_min: u32,
+    pub knock_max_hops: u32,
+    pub knock_retry_base_ms: u64,
+    // openbot module (feature "openbot"): native peer subprocess + session
+    // credential_ref, mirroring the Python facade's bridge.native_call.
+    pub openbot_peer_binary: Option<PathBuf>,
+    pub openbot_session_credential_ref: Option<String>,
 }
 
 fn env(key: &str) -> Option<String> {
@@ -132,6 +140,19 @@ impl Config {
             upstream_authorize_url: env("OPENCODE_MCP_UPSTREAM_AUTHORIZE_URL"),
             upstream_token_url: env("OPENCODE_MCP_UPSTREAM_TOKEN_URL"),
             upstream_jwks_uri: env("OPENCODE_MCP_UPSTREAM_JWKS_URI"),
+            // Safe default: knock/openbot/muse scopes are NOT requested
+            // upstream until the operator creates the Authentik scope
+            // mappings for them (requesting an undefined scope can fail
+            // the whole upstream authorize). To let Authentik-issued
+            // tokens carry knock.send, create knock.send/knock.admin
+            // scope mappings emitting knock_send/knock_admin boolean
+            // claims, then set OPENCODE_MCP_UPSTREAM_SCOPES="openid
+            // opencode.use opencode.admin knock.send knock.admin
+            // offline_access". Likewise muse.chat -> muse_chat boolean
+            // for agent subscribers, and approvals.answer ->
+            // approvals_answer boolean mapped ONLY for Abdul's own
+            // client/group, appended only when that client must hold it
+            // (docs/wake-verification.md, operator steps).
             upstream_scopes: env("OPENCODE_MCP_UPSTREAM_SCOPES")
                 .unwrap_or_else(|| "openid opencode.use opencode.admin offline_access".into()),
             trusted_issuers,
@@ -172,6 +193,17 @@ impl Config {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(10),
             signing_key_file: env("OPENCODE_MCP_SIGNING_KEY_FILE").map(PathBuf::from),
+            knock_rate_per_min: env("OPENCODE_MCP_KNOCK_RATE_PER_MIN")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60),
+            knock_max_hops: env("OPENCODE_MCP_KNOCK_MAX_HOPS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8),
+            knock_retry_base_ms: env("OPENCODE_MCP_KNOCK_RETRY_BASE_MS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1000),
+            openbot_peer_binary: env("OPENCODE_MCP_OPENBOT_PEER_BINARY").map(PathBuf::from),
+            openbot_session_credential_ref: env("OPENCODE_MCP_OPENBOT_SESSION_CREDENTIAL_REF"),
         };
         if cfg.auth_disabled {
             let host = cfg.bind.rsplit(':').nth(1).unwrap_or("");
@@ -233,6 +265,11 @@ impl Default for Config {
             request_timeout_secs: 30,
             connect_timeout_secs: 10,
             signing_key_file: None,
+            knock_rate_per_min: 60,
+            knock_max_hops: 8,
+            knock_retry_base_ms: 1000,
+            openbot_peer_binary: None,
+            openbot_session_credential_ref: None,
         }
     }
 }
