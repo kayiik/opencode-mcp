@@ -1,9 +1,18 @@
 #!/usr/bin/env bash
 # Build the image, run it isolated, probe the auth challenge + healthcheck,
 # and report image size and idle memory. Usage: scripts/image.sh [tag]
+# Set IMAGE_FEATURES=<cargo features> to build a feature-enabled variant
+# (passed as the Dockerfile FEATURES build-arg). Unset (the default for
+# local builds) builds the plain opencode-only surface. The reviewed-main
+# publish job sets IMAGE_FEATURES=knock: main releases always ship knock
+# on (Abdul, option B, 2026-12-17).
 set -euo pipefail
 tag="${1:-opencode-mcp:check}"
-docker build -t "$tag" .
+build_args=()
+if [ -n "${IMAGE_FEATURES:-}" ]; then
+  build_args+=(--build-arg "FEATURES=$IMAGE_FEATURES")
+fi
+docker build "${build_args[@]}" -t "$tag" .
 echo "image size: $(docker image inspect "$tag" --format '{{.Size}}' | numfmt --to=iec) ($(docker image inspect "$tag" --format '{{.Size}}') bytes)"
 name="opencode-mcp-check-$$"
 cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
