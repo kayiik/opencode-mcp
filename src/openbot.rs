@@ -60,8 +60,10 @@ pub const CORE_TOOLS: &[&str] = &[
     "openbot.send_message",
 ];
 
-/// Grant-gated operations tools (operations.TOOLS = READS | WRITES), visible
-/// per host policy in the Python facade. Port list, not yet implemented.
+/// Grant-gated operations tools (operations.TOOLS = READS | WRITES),
+/// visible per host policy in the Python facade. Ported in phase 3
+/// (issue #14): reads forward through the policy gate, writes reuse
+/// the receipt store; see validate_operation_args / run_operation.
 pub const OPERATIONS_TOOLS: &[&str] = &[
     "openbot.get_host_status",
     "openbot.list_agent_activity",
@@ -1381,14 +1383,17 @@ impl OpenBotModule {
                 "openbot.read_messages", "openbot.list_channels", "openbot.read_channel",
                 "openbot.list_channel_tasks", "openbot.read_channel_events",
                 "openbot.send_message", "openbot.send_channel_message",
+                "openbot.operations (all grant-gated operations tools, phase 3)",
             ],
             "transport_configured": self.transport.is_some(),
             "policy_configured": self.policy.is_some(),
             "store_configured": self.store.is_some(),
-            "note": "Phases 1-2 (issue #14): policy engine, core read tools, \
-                     send receipts/dedup and the channel-events feed ported; \
-                     channel changes also publish as the openbot.channel_changed \
-                     MCP Events type. Operations tools, the persistent peer \
+            "note": "Phases 1-3 (issue #14): policy engine, core read tools, \
+                     send receipts/dedup, the channel-events feed and all \
+                     grant-gated operations tools ported; channel changes \
+                     also publish as the openbot.channel_changed MCP Events \
+                     type. Operations tools are listed only when a pinned \
+                     host's policy makes them visible. The persistent peer \
                      watch jobs and the account login flow remain on the \
                      checklist. Listing hosts does not establish connectivity.",
         })
@@ -1831,6 +1836,970 @@ impl OpenBotModule {
             }),
         )
         .await
+    }
+
+    /// One operations tool (operations.register): the facade's
+    /// tool-layer validation runs first (validate_operation_args,
+    /// including its transforms), then reads go through the plain
+    /// policy gate and writes through the receipt store — the same
+    /// run_receipted path as the core sends, no new send path.
+    /// get_host_status additionally merges the facade wrapper's
+    /// policyTools enrichment.
+    pub async fn run_operation(
+        &self,
+        op: &str,
+        host_id: &str,
+        args: Value,
+    ) -> Result<Value, OpenBotError> {
+        if !is_valid_id(host_id) {
+            return Err(invalid_arg("host_id is not a valid Id"));
+        }
+        let args = validate_operation_args(op, args)?;
+        if op == "get_host_status" {
+            let mut result = self.run_core(op, Some(host_id), args).await?;
+            let policy = self.policy.as_ref().ok_or_else(|| {
+                OpenBotError::NotConfigured(
+                    "openbot policy not configured (OPENCODE_MCP_OPENBOT_POLICY_PATH)".into(),
+                )
+            })?;
+            let host = policy
+                .hosts
+                .get(host_id)
+                .ok_or_else(|| OpenBotError::Refused("Host is not pinned".into()))?;
+            let mut tools: Vec<&str> = OPERATIONS_TOOLS
+                .iter()
+                .map(|name| name.strip_prefix("openbot.").unwrap_or(name))
+                .filter(|name| visible(host, name))
+                .collect();
+            tools.sort_unstable();
+            result["policyTools"] = json!(tools);
+            return Ok(result);
+        }
+        if is_read_op(op) {
+            return self.run_core(op, Some(host_id), args).await;
+        }
+        self.run_receipted(op, Some(host_id), args).await
+    }
+}
+
+// ---- Operation tool argument validation (phase 3, issue #14) ----
+//
+// Port of the facade's tool-layer validation (operations.py register()
+// signatures, the pydantic field types and the model validators).
+// FastMCP validates arguments before the tool body runs, so this runs
+// before the policy gate in prepare_query — a malformed call is
+// refused even for an unpinned host, exactly as in the facade. It also
+// performs the facade's argument transforms: request_id becomes the
+// canonical clientMessageId (change() sends str(UUID)), routine owner
+// fields become agentId/channelId (the owner() helper; list_routines
+// is the exception and keeps ownerKind/ownerId), the answers list
+// becomes the {question_id: choices} map, and strip_whitespace field
+// types (Name/Title/Text, Custom.expression) are trimmed in place.
+// Error strings the facade defines verbatim are preserved; generic
+// field failures use a short field-named message (pydantic's own
+// wording is not part of the wire behaviour).
+
+fn invalid_arg(message: &str) -> OpenBotError {
+    OpenBotError::Refused(message.into())
+}
+
+fn strict_int(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok())),
+        _ => None,
+    }
+}
+
+fn present<'a>(args: &'a Value, key: &str) -> Option<&'a Value> {
+    args.get(key).filter(|v| !v.is_null())
+}
+
+fn check_id(value: &Value, field: &str) -> Result<(), OpenBotError> {
+    match value.as_str() {
+        Some(s) if is_valid_id(s) => Ok(()),
+        _ => Err(invalid_arg(&format!("{field} is not a valid Id"))),
+    }
+}
+
+fn check_digest(value: &Value, field: &str) -> Result<(), OpenBotError> {
+    match value.as_str() {
+        Some(s) if is_valid_digest(s) => Ok(()),
+        _ => Err(invalid_arg(&format!("{field} is not a valid Digest"))),
+    }
+}
+
+fn check_int_range(value: &Value, field: &str, min: i64, max: i64) -> Result<(), OpenBotError> {
+    match strict_int(value) {
+        Some(n) if (min..=max).contains(&n) => Ok(()),
+        _ => Err(invalid_arg(&format!(
+            "{field} must be an integer between {min} and {max}"
+        ))),
+    }
+}
+
+/// Sequence: 0 ..= 2^53-1 (operations.Sequence).
+fn check_sequence(value: &Value, field: &str) -> Result<(), OpenBotError> {
+    check_int_range(value, field, 0, 9_007_199_254_740_991)
+}
+
+fn check_text(
+    value: &Value,
+    field: &str,
+    min: usize,
+    max: usize,
+    nonblank: bool,
+) -> Result<(), OpenBotError> {
+    match value.as_str() {
+        Some(s)
+            if (min..=max).contains(&s.chars().count())
+                && (!nonblank || s.chars().any(|c| !c.is_whitespace())) =>
+        {
+            Ok(())
+        }
+        _ => Err(invalid_arg(&format!(
+            "{field} must be between {min} and {max} characters"
+        ))),
+    }
+}
+
+fn check_enum(value: &Value, field: &str, allowed: &[&str]) -> Result<(), OpenBotError> {
+    match value.as_str() {
+        Some(s) if allowed.contains(&s) => Ok(()),
+        _ => Err(invalid_arg(&format!("{field} is not an allowed value"))),
+    }
+}
+
+fn check_bool(value: &Value, field: &str) -> Result<(), OpenBotError> {
+    if value.is_boolean() {
+        Ok(())
+    } else {
+        Err(invalid_arg(&format!("{field} must be a boolean")))
+    }
+}
+
+fn check_pending_id(value: &Value) -> Result<(), OpenBotError> {
+    match value {
+        Value::String(s) if (1..=128).contains(&s.chars().count()) => Ok(()),
+        Value::Number(_) => check_int_range(
+            value,
+            "pendingId",
+            -9_007_199_254_740_991,
+            9_007_199_254_740_991,
+        ),
+        _ => Err(invalid_arg("pendingId is not a valid PendingId")),
+    }
+}
+
+fn check_hour(value: &Value, field: &str) -> Result<(), OpenBotError> {
+    let ok = value.as_str().is_some_and(|s| {
+        let b = s.as_bytes();
+        b.len() == 5
+            && b[2] == b':'
+            && b[..2].iter().all(|c| c.is_ascii_digit())
+            && b[3..].iter().all(|c| c.is_ascii_digit())
+            && s[..2].parse::<u32>().is_ok_and(|h| h <= 23)
+            && s[3..].parse::<u32>().is_ok_and(|m| m <= 59)
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid_arg(&format!(
+            "{field} must be a 24-hour HH:MM time"
+        )))
+    }
+}
+
+fn valid_calendar_date(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.len() != 3
+        || parts[0].len() != 4
+        || parts[1].len() != 2
+        || parts[2].len() != 2
+        || !parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let (year, month, day) = (
+        parts[0].parse::<i64>().unwrap_or(0),
+        parts[1].parse::<i64>().unwrap_or(0),
+        parts[2].parse::<i64>().unwrap_or(0),
+    );
+    if !(1..=12).contains(&month) || day < 1 {
+        return false;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    day <= days[(month - 1) as usize]
+}
+
+/// AwareDatetime, approximated: an ISO date + time carrying a UTC
+/// offset (`Z` or ±HH:MM). Pydantic accepts more spellings; the peer
+/// only ever sees the facade's own serialised form.
+fn check_aware_datetime(value: &Value, field: &str) -> Result<(), OpenBotError> {
+    let ok = value.as_str().is_some_and(|s| {
+        let (date, rest) = match s.split_once(['T', ' ']) {
+            Some(pair) => pair,
+            None => return false,
+        };
+        if !valid_calendar_date(date) {
+            return false;
+        }
+        let time_len = rest.find(['Z', '+', '-']).unwrap_or(usize::MAX);
+        if time_len == usize::MAX {
+            return false;
+        }
+        let (time, offset) = rest.split_at(time_len);
+        let tparts: Vec<&str> = time.split(':').collect();
+        let time_ok = (tparts.len() == 2 || tparts.len() == 3)
+            && tparts[0].len() == 2
+            && tparts[0].parse::<u32>().is_ok_and(|h| h <= 23)
+            && tparts[1].len() == 2
+            && tparts[1].parse::<u32>().is_ok_and(|m| m <= 59)
+            && (tparts.len() == 2
+                || tparts[2].split('.').next().is_some_and(|sec| {
+                    sec.len() == 2 && sec.parse::<u32>().is_ok_and(|v| v <= 60)
+                }));
+        let offset_ok = offset == "Z" || {
+            let b = offset.as_bytes();
+            b.len() == 6
+                && (b[0] == b'+' || b[0] == b'-')
+                && b[3] == b':'
+                && offset[1..3].parse::<u32>().is_ok_and(|h| h <= 23)
+                && offset[4..6].parse::<u32>().is_ok_and(|m| m <= 59)
+        };
+        time_ok && offset_ok
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid_arg(&format!(
+            "{field} must be a timezone-aware datetime"
+        )))
+    }
+}
+
+/// IANA zone check mirroring zoneinfo.ZoneInfo: the facade resolves
+/// names against the system tz database (or the tzdata package); this
+/// checks the same system database. Path-shaped names are rejected
+/// the way ZoneInfo rejects them.
+fn check_timezone(value: &Value) -> Result<(), OpenBotError> {
+    let Some(name) = value.as_str() else {
+        return Err(invalid_arg("timezone must be a string"));
+    };
+    if name.is_empty()
+        || name.chars().count() > 128
+        || name.starts_with('/')
+        || name.contains('\\')
+        || name.split('/').any(|part| part == ".." || part.is_empty())
+    {
+        return Err(invalid_arg("Use an IANA time zone"));
+    }
+    let path = std::path::Path::new("/usr/share/zoneinfo").join(name);
+    if path.is_file() {
+        Ok(())
+    } else {
+        Err(invalid_arg("Use an IANA time zone"))
+    }
+}
+
+fn check_no_extra(object: &Value, allowed: &[&str], field: &str) -> Result<(), OpenBotError> {
+    match object.as_object() {
+        Some(map) if map.keys().all(|k| allowed.contains(&k.as_str())) => Ok(()),
+        Some(_) => Err(invalid_arg(&format!("{field} has an unknown field"))),
+        None => Err(invalid_arg(&format!("{field} must be an object"))),
+    }
+}
+
+fn check_int_list(
+    value: &Value,
+    field: &str,
+    min_len: usize,
+    max_len: usize,
+    min: i64,
+    max: i64,
+) -> Result<(), OpenBotError> {
+    match value.as_array() {
+        Some(items)
+            if (min_len..=max_len).contains(&items.len())
+                && items
+                    .iter()
+                    .all(|i| strict_int(i).is_some_and(|n| (min..=max).contains(&n))) =>
+        {
+            Ok(())
+        }
+        _ => Err(invalid_arg(&format!("{field} is not a valid list"))),
+    }
+}
+
+fn check_schedule(value: &Value, field: &str) -> Result<(), OpenBotError> {
+    let Some(kind) = value.get("kind").and_then(|k| k.as_str()) else {
+        return Err(invalid_arg(&format!("{field} must be a schedule object")));
+    };
+    match kind {
+        "hourly" => {
+            check_no_extra(value, &["kind", "minute"], field)?;
+            check_int_range(&value["minute"], "minute", 0, 59)
+        }
+        "daily" | "weekdays" => {
+            check_no_extra(value, &["kind", "time"], field)?;
+            check_hour(&value["time"], "time")
+        }
+        "weekly" => {
+            check_no_extra(value, &["kind", "weekday", "time"], field)?;
+            check_int_range(&value["weekday"], "weekday", 0, 6)?;
+            check_hour(&value["time"], "time")
+        }
+        "monthly" => {
+            check_no_extra(value, &["kind", "day", "time"], field)?;
+            check_int_range(&value["day"], "day", 1, 31)?;
+            check_hour(&value["time"], "time")
+        }
+        "once" => {
+            check_no_extra(value, &["kind", "date", "time"], field)?;
+            match value["date"].as_str() {
+                Some(date) if valid_calendar_date(date) => {}
+                _ => return Err(invalid_arg("date must be a valid calendar date")),
+            }
+            check_hour(&value["time"], "time")
+        }
+        "interval" => {
+            check_no_extra(value, &["kind", "amount", "unit", "anchorAt"], field)?;
+            check_int_range(&value["amount"], "amount", 1, 100_000)?;
+            check_enum(&value["unit"], "unit", &["minutes", "hours", "days"])?;
+            if value["unit"].as_str() == Some("minutes")
+                && strict_int(&value["amount"]).is_some_and(|n| n < 3)
+            {
+                return Err(invalid_arg("The minimum interval is three minutes"));
+            }
+            check_aware_datetime(&value["anchorAt"], "anchorAt")
+        }
+        "custom" => {
+            check_no_extra(value, &["kind", "expression"], field)?;
+            check_text(&value["expression"], "expression", 1, 255, false)
+        }
+        "advanced" => {
+            check_no_extra(value, &["kind", "months", "days", "time"], field)?;
+            check_int_list(&value["months"], "months", 1, 12, 1, 12)?;
+            let days = &value["days"];
+            match days.get("kind").and_then(|k| k.as_str()) {
+                Some("every-day") => check_no_extra(days, &["kind"], "days")?,
+                Some("days-of-week") => {
+                    check_no_extra(days, &["kind", "days"], "days")?;
+                    check_int_list(&days["days"], "days", 1, 7, 0, 6)?;
+                }
+                Some("days-of-month") => {
+                    check_no_extra(days, &["kind", "days"], "days")?;
+                    check_int_list(&days["days"], "days", 1, 31, 1, 31)?;
+                }
+                _ => return Err(invalid_arg("days must be a schedule days object")),
+            }
+            let time = &value["time"];
+            match time.get("kind").and_then(|k| k.as_str()) {
+                Some("at-time") => {
+                    check_no_extra(time, &["kind", "time"], "time")?;
+                    check_hour(&time["time"], "time")?;
+                }
+                Some("every") => {
+                    check_no_extra(time, &["kind", "amount", "unit"], "time")?;
+                    check_int_range(&time["amount"], "amount", 1, 100_000)?;
+                    check_enum(&time["unit"], "unit", &["minutes", "hours"])?;
+                    if time["unit"].as_str() == Some("minutes")
+                        && strict_int(&time["amount"]).is_some_and(|n| n < 3)
+                    {
+                        return Err(invalid_arg("The minimum interval is three minutes"));
+                    }
+                }
+                _ => return Err(invalid_arg("time must be a schedule time object")),
+            }
+            Ok(())
+        }
+        _ => Err(invalid_arg(&format!(
+            "{field} has an unknown schedule kind"
+        ))),
+    }
+}
+
+/// operations.Routine (create_routine's `changes` payload).
+fn check_routine(value: &Value) -> Result<(), OpenBotError> {
+    check_no_extra(
+        value,
+        &[
+            "name",
+            "instruction",
+            "timezone",
+            "schedule",
+            "active",
+            "runIn",
+            "missedPolicy",
+            "limitPolicy",
+        ],
+        "routine",
+    )?;
+    check_text(&value["name"], "name", 1, 80, false)?;
+    check_text(&value["instruction"], "instruction", 1, 32_000, true)?;
+    check_timezone(&value["timezone"])?;
+    check_schedule(&value["schedule"], "schedule")?;
+    if let Some(active) = present(value, "active") {
+        check_bool(active, "active")?;
+    }
+    if let Some(run_in) = present(value, "runIn") {
+        check_enum(run_in, "runIn", &["chat", "thread"])?;
+    }
+    if let Some(policy) = present(value, "missedPolicy") {
+        check_enum(policy, "missedPolicy", &["skip", "run-once"])?;
+    }
+    if let Some(policy) = present(value, "limitPolicy") {
+        check_enum(policy, "limitPolicy", &["skip", "wait"])?;
+    }
+    Ok(())
+}
+
+/// The Patch base rule: at least one non-null change.
+fn check_patch_nonempty(value: &Value) -> Result<(), OpenBotError> {
+    match value.as_object() {
+        Some(map) if map.values().any(|v| !v.is_null()) => Ok(()),
+        _ => Err(invalid_arg("Supply at least one change")),
+    }
+}
+
+fn check_routine_patch(value: &Value) -> Result<(), OpenBotError> {
+    check_no_extra(
+        value,
+        &[
+            "name",
+            "instruction",
+            "active",
+            "schedule",
+            "runIn",
+            "missedPolicy",
+            "limitPolicy",
+        ],
+        "changes",
+    )?;
+    check_patch_nonempty(value)?;
+    if let Some(name) = present(value, "name") {
+        check_text(name, "name", 1, 80, false)?;
+    }
+    if let Some(instruction) = present(value, "instruction") {
+        check_text(instruction, "instruction", 1, 32_000, true)?;
+    }
+    if let Some(active) = present(value, "active") {
+        check_bool(active, "active")?;
+    }
+    if let Some(schedule) = present(value, "schedule") {
+        check_schedule(schedule, "schedule")?;
+    }
+    if let Some(run_in) = present(value, "runIn") {
+        check_enum(run_in, "runIn", &["chat", "thread"])?;
+    }
+    if let Some(policy) = present(value, "missedPolicy") {
+        check_enum(policy, "missedPolicy", &["skip", "run-once"])?;
+    }
+    if let Some(policy) = present(value, "limitPolicy") {
+        check_enum(policy, "limitPolicy", &["skip", "wait"])?;
+    }
+    Ok(())
+}
+
+fn check_profile_patch(value: &Value) -> Result<(), OpenBotError> {
+    check_no_extra(
+        value,
+        &[
+            "name",
+            "title",
+            "description",
+            "notifications",
+            "provider",
+            "model",
+            "reasoningEffort",
+        ],
+        "changes",
+    )?;
+    check_patch_nonempty(value)?;
+    if let Some(name) = present(value, "name") {
+        check_text(name, "name", 1, 80, false)?;
+    }
+    if let Some(title) = present(value, "title") {
+        check_text(title, "title", 1, 120, false)?;
+    }
+    if let Some(description) = present(value, "description") {
+        check_text(description, "description", 0, 2_000, false)?;
+    }
+    if let Some(notifications) = present(value, "notifications") {
+        check_bool(notifications, "notifications")?;
+    }
+    if let Some(provider) = present(value, "provider") {
+        check_id(provider, "provider")?;
+    }
+    if let Some(model) = present(value, "model") {
+        check_text(model, "model", 1, 160, false)?;
+    }
+    if let Some(effort) = present(value, "reasoningEffort") {
+        check_enum(
+            effort,
+            "reasoningEffort",
+            &[
+                "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+            ],
+        )?;
+    }
+    if present(value, "model").is_some() != present(value, "provider").is_some() {
+        return Err(invalid_arg("Specify both provider and model"));
+    }
+    Ok(())
+}
+
+fn check_channel_patch(value: &Value) -> Result<(), OpenBotError> {
+    check_no_extra(
+        value,
+        &["name", "title", "instructions", "leadAgentId", "members"],
+        "changes",
+    )?;
+    check_patch_nonempty(value)?;
+    if let Some(name) = present(value, "name") {
+        check_text(name, "name", 1, 80, false)?;
+    }
+    if let Some(title) = present(value, "title") {
+        check_text(title, "title", 1, 120, false)?;
+    }
+    if let Some(instructions) = present(value, "instructions") {
+        check_text(instructions, "instructions", 0, 2_000, false)?;
+    }
+    if let Some(lead) = present(value, "leadAgentId") {
+        check_id(lead, "leadAgentId")?;
+    }
+    if let Some(members) = present(value, "members") {
+        check_id_list(members, "members", 1, 100)?;
+    }
+    Ok(())
+}
+
+fn check_id_list(
+    value: &Value,
+    field: &str,
+    min: usize,
+    max: usize,
+) -> Result<Vec<String>, OpenBotError> {
+    match value.as_array() {
+        Some(items) if (min..=max).contains(&items.len()) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                check_id(item, field)?;
+                out.push(item.as_str().unwrap_or_default().to_string());
+            }
+            Ok(out)
+        }
+        _ => Err(invalid_arg(&format!(
+            "{field} must be a list of {min} to {max} Ids"
+        ))),
+    }
+}
+
+/// Python UUID parsing as change() applies it: braces / urn prefix /
+/// missing hyphens / upper case all canonicalise via str(UUID).
+fn canonicalize_uuid(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_string();
+    if let Some(rest) = s.strip_prefix("urn:uuid:") {
+        s = rest.to_string();
+    }
+    if s.starts_with('{') && s.ends_with('}') {
+        s = s[1..s.len() - 1].to_string();
+    }
+    let hex: String = s.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let hex = hex.to_lowercase();
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
+/// Custom schedule expressions are a strip type too, nested inside
+/// the schedule object.
+fn trim_schedule_expression(changes: &mut Value) {
+    if changes
+        .get("schedule")
+        .and_then(|s| s.get("kind"))
+        .and_then(|k| k.as_str())
+        == Some("custom")
+        && let Some(schedule) = changes.get_mut("schedule")
+    {
+        trim_field(schedule, "expression");
+    }
+}
+
+/// Trim a strip_whitespace field in place (Name/Title/Text types and
+/// the broadcast text), as pydantic hands the stripped value onward.
+fn trim_field(args: &mut Value, key: &str) {
+    if let Some(text) = args
+        .get_mut(key)
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    {
+        args[key] = json!(text.trim());
+    }
+}
+
+/// Validate + transform one operations call's arguments. `args` uses
+/// the facade's query field names (camelCase), as the tool handlers
+/// build them; the returned object is what prepare_query gates and
+/// the peer receives.
+pub fn validate_operation_args(op: &str, mut args: Value) -> Result<Value, OpenBotError> {
+    if !is_operation_tool(op) {
+        return Err(invalid_arg("Unknown operation"));
+    }
+    // Ids shared by many ops.
+    for key in [
+        "agentId",
+        "channelId",
+        "workflowId",
+        "routineId",
+        "taskId",
+        "turnId",
+        "deliveryId",
+        "waitId",
+        "runId",
+        "stepId",
+        "recipientAgentId",
+        "expectedTurnId",
+        "leadAgentId",
+    ] {
+        if let Some(value) = present(&args, key) {
+            check_id(value, key)?;
+        }
+    }
+    if let Some(digest) = present(&args, "reviewDigest") {
+        check_digest(digest, "reviewDigest")?;
+    }
+    if let Some(pending) = present(&args, "pendingId") {
+        check_pending_id(pending)?;
+    }
+    if let Some(offset) = present(&args, "offset") {
+        check_sequence(offset, "offset")?;
+    }
+    // Per-op limit flavour: Page (1..10) vs Limit (1..50).
+    if let Some(limit) = present(&args, "limit") {
+        let max = match op {
+            "list_agent_activity" | "list_pending_questions" | "list_routines" => 10,
+            _ => 50,
+        };
+        check_int_range(limit, "limit", 1, max)?;
+    }
+    if let Some(revision) = present(&args, "expectedRevision") {
+        check_sequence(revision, "expectedRevision")?;
+    }
+    if let Some(before) = present(&args, "beforeSequence") {
+        check_sequence(before, "beforeSequence")?;
+    }
+    for key in ["name", "title", "text"] {
+        trim_field(&mut args, key);
+    }
+
+    match op {
+        // ---- reads ----
+        "get_host_status" | "get_agent_profile" | "list_agent_skills" | "list_agent_waits"
+        | "get_usage" => {}
+        "list_models" | "list_workflows" => {}
+        "list_attention" => {
+            if let Some(kind) = present(&args, "kind") {
+                check_enum(
+                    kind,
+                    "kind",
+                    &["approval", "question", "takeover", "failed", "reply"],
+                )?;
+            }
+        }
+        "list_agent_activity" | "list_pending_questions" | "list_queue" => {}
+        "list_archived_threads" => {
+            if let Some(before) = present(&args, "before") {
+                check_no_extra(before, &["updatedAt", "threadId"], "before")?;
+                check_text(&before["updatedAt"], "updatedAt", 1, 160, false)?;
+                check_id(&before["threadId"], "threadId")?;
+            }
+        }
+        "read_message_page" => {
+            if let Some(before) = present(&args, "before") {
+                check_text(before, "before", 1, 1024, false)?;
+            }
+            if present(&args, "taskId").is_some() && present(&args, "before").is_none() {
+                return Err(invalid_arg("Supply a task message ID from read_messages"));
+            }
+        }
+        "read_agent_instructions" => {}
+        "read_pending_approval" => {}
+        "list_routines" => {
+            check_enum(&args["ownerKind"], "ownerKind", &["agent", "channel"])?;
+            if let Some(owner_id) = present(&args, "ownerId") {
+                check_id(owner_id, "ownerId")?;
+            }
+        }
+        "read_routine" | "list_routine_runs" | "list_webhook_activity" => {
+            map_routine_owner(&mut args)?;
+        }
+        "read_workflow" => {}
+        "list_workflow_runs" => {
+            if let Some(before) = present(&args, "before") {
+                check_text(before, "before", 1, 160, false)?;
+            }
+        }
+        "read_workflow_run" => {}
+        // ---- writes ----
+        _ => {
+            let raw = args
+                .get("clientMessageId")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let canonical = canonicalize_uuid(&raw)
+                .ok_or_else(|| invalid_arg("Input should be a valid UUID"))?;
+            args["clientMessageId"] = json!(canonical);
+        }
+    }
+
+    match op {
+        "respond_to_approval" => {
+            check_enum(&args["decision"], "decision", &["accept", "decline"])?;
+        }
+        "answer_question" => {
+            let answers = args
+                .get("answers")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if answers.is_empty() || answers.len() > 32 {
+                return Err(invalid_arg("answers must be a list of 1 to 32 answers"));
+            }
+            let mut mapped = serde_json::Map::new();
+            let mut total = 0usize;
+            for answer in &answers {
+                check_no_extra(answer, &["question_id", "choices"], "answers")?;
+                check_id(&answer["question_id"], "question_id")?;
+                let question = answer["question_id"].as_str().unwrap_or_default();
+                let choices = answer
+                    .get("choices")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if choices.is_empty() || choices.len() > 32 {
+                    return Err(invalid_arg("choices must be a list of 1 to 32 answers"));
+                }
+                let mut texts = Vec::with_capacity(choices.len());
+                for choice in &choices {
+                    // Text strips before its length check (pydantic order).
+                    let text = choice.as_str().unwrap_or_default().trim().to_string();
+                    check_text(&json!(text), "choices", 1, 8000, false)?;
+                    total += text.chars().count();
+                    texts.push(json!(text));
+                }
+                if mapped.insert(question.to_string(), json!(texts)).is_some() {
+                    return Err(invalid_arg("Duplicate question or answers too long"));
+                }
+            }
+            if total > 32_000 {
+                return Err(invalid_arg("Duplicate question or answers too long"));
+            }
+            args["answers"] = Value::Object(mapped);
+        }
+        "update_agent_instructions" => {
+            check_text(&args["text"], "text", 1, 32_000, true)?;
+        }
+        "update_agent_profile" => {
+            // ProfilePatch name/title are strip types: trim first.
+            if let Some(changes) = args.get_mut("changes") {
+                for key in ["name", "title"] {
+                    trim_field(changes, key);
+                }
+            }
+            check_profile_patch(&args["changes"])?;
+        }
+        "cancel_wait" | "stop_workflow_run" => {}
+        "start_thread" => {
+            check_text(&args["text"], "text", 1, 8000, false)?;
+        }
+        "control_thread" => {
+            check_enum(&args["action"], "action", &["stop", "close", "reopen"])?;
+        }
+        "rename_thread" => {
+            check_text(&args["title"], "title", 1, 120, false)?;
+        }
+        "control_turn" => {
+            check_enum(
+                &args["action"],
+                "action",
+                &["interrupt", "retry", "acknowledge_failure"],
+            )?;
+        }
+        "control_queued_message" => {
+            check_enum(&args["action"], "action", &["cancel", "steer", "update"])?;
+            let action = args["action"].as_str().unwrap_or_default().to_string();
+            let has_text = present(&args, "text").is_some();
+            let has_turn = present(&args, "expectedTurnId").is_some();
+            if (action == "update") != has_text || (action == "steer") != has_turn {
+                return Err(invalid_arg(
+                    "Supply only the fields for the selected queue action",
+                ));
+            }
+            if let Some(text) = present(&args, "text") {
+                check_text(text, "text", 1, 8000, false)?;
+            }
+        }
+        "reorder_queue" => {
+            let ids = check_id_list(&args["deliveryIds"], "deliveryIds", 1, 100)?;
+            let mut unique = ids.clone();
+            unique.sort();
+            unique.dedup();
+            if unique.len() != ids.len() {
+                return Err(invalid_arg("Duplicate delivery IDs"));
+            }
+        }
+        "control_channel_task" => {
+            check_enum(
+                &args["action"],
+                "action",
+                &["stop", "resume", "reassign", "cancel"],
+            )?;
+            let reassign = args["action"].as_str() == Some("reassign");
+            if reassign != present(&args, "recipientAgentId").is_some() {
+                return Err(invalid_arg("Specify a recipient only for reassignment"));
+            }
+        }
+        "update_channel" => {
+            if let Some(changes) = args.get_mut("changes") {
+                for key in ["name", "title"] {
+                    trim_field(changes, key);
+                }
+            }
+            check_channel_patch(&args["changes"])?;
+        }
+        "set_channel_archived" => {
+            check_bool(&args["archived"], "archived")?;
+        }
+        "set_workflow_paused" => {
+            check_bool(&args["paused"], "paused")?;
+        }
+        "start_workflow" | "retry_workflow_step" => {}
+        "decide_workflow_step" => {
+            check_bool(&args["approved"], "approved")?;
+        }
+        "create_routine" => {
+            let owner_kind = map_routine_owner(&mut args)?;
+            if let Some(changes) = args.get_mut("changes") {
+                trim_field(changes, "name");
+                trim_schedule_expression(changes);
+            }
+            check_routine(&args["changes"])?;
+            let changes = args["changes"].clone();
+            if owner_kind == "channel" && present(&changes, "runIn").is_some() {
+                return Err(invalid_arg("Channel routines cannot set runIn"));
+            }
+        }
+        "update_routine" => {
+            let owner_kind = map_routine_owner(&mut args)?;
+            if let Some(changes) = args.get_mut("changes") {
+                trim_field(changes, "name");
+                trim_schedule_expression(changes);
+            }
+            check_routine_patch(&args["changes"])?;
+            let changes = args["changes"].clone();
+            if owner_kind == "channel" && present(&changes, "runIn").is_some() {
+                return Err(invalid_arg("Channel routines cannot set runIn"));
+            }
+        }
+        "test_routine" | "delete_routine" => {
+            map_routine_owner(&mut args)?;
+        }
+        "create_agent" => {
+            check_text(&args["name"], "name", 1, 80, false)?;
+            check_text(&args["description"], "description", 0, 2_000, false)?;
+            trim_field(&mut args, "initialMessage");
+            check_text(&args["initialMessage"], "initialMessage", 1, 8000, false)?;
+            if present(&args, "provider").is_some() != present(&args, "model").is_some() {
+                return Err(invalid_arg("Specify both provider and model"));
+            }
+            if let Some(provider) = present(&args, "provider") {
+                check_id(provider, "provider")?;
+            }
+            if let Some(model) = present(&args, "model") {
+                check_text(model, "model", 1, 160, false)?;
+            }
+        }
+        "create_channel" => {
+            check_text(&args["name"], "name", 1, 80, false)?;
+            check_text(&args["title"], "title", 1, 120, false)?;
+            check_text(&args["instructions"], "instructions", 0, 2_000, false)?;
+            let members = check_id_list(&args["members"], "members", 1, 100)?;
+            let lead = args["leadAgentId"].as_str().unwrap_or_default();
+            let mut unique = members.clone();
+            unique.sort();
+            unique.dedup();
+            if !members.iter().any(|m| m == lead) || unique.len() != members.len() {
+                return Err(invalid_arg("Expected distinct members including the lead"));
+            }
+        }
+        "broadcast_channel_message" => {
+            check_text(&args["text"], "text", 1, 7990, false)?;
+        }
+        _ => {}
+    }
+    Ok(args)
+}
+
+/// The facade's owner() helper for routine ops: ownerKind/ownerId
+/// become exactly one of agentId/channelId in the query. Returns the
+/// owner kind for the runIn rules.
+fn map_routine_owner(args: &mut Value) -> Result<String, OpenBotError> {
+    let kind = args
+        .get("ownerKind")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    check_enum(&json!(kind), "ownerKind", &["agent", "channel"])?;
+    let owner_id = args
+        .get("ownerId")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    check_id(&json!(owner_id), "ownerId")?;
+    if let Some(object) = args.as_object_mut() {
+        object.remove("ownerKind");
+        object.remove("ownerId");
+        let key = if kind == "agent" {
+            "agentId"
+        } else {
+            "channelId"
+        };
+        object.insert(key.to_string(), json!(owner_id));
+    }
+    Ok(kind)
+}
+
+/// Conditional registration (operations.register): an operations tool
+/// is listed only when some pinned host's policy makes it visible.
+pub fn any_host_visible(policy: Option<&Policy>, op: &str) -> bool {
+    match policy {
+        Some(policy) => policy.hosts.values().any(|host| visible(host, op)),
+        None => false,
     }
 }
 
@@ -2615,5 +3584,434 @@ mod tests {
         let read = module.read_channel_events(3, 40).unwrap();
         assert_eq!(read["gap"], json!(false));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- Phase 3: operations tools (issue #14) ----
+    // Mirrors test_operations.py::test_matching_native_surface_and_annotations
+    // (set sizes), test_tools_and_schedules (validators + owner mapping)
+    // and the receipt cases, at the module layer.
+
+    const TEST_UUID: &str = "123e4567-e89b-42d3-a456-426614174000";
+
+    #[test]
+    fn operation_catalog_counts_match_facade_sets() {
+        // operations.TOOLS = READS (22) | WRITES (26) = 48. (Issue #14
+        // says 47; the facade's own sets and register() list count 48 —
+        // recorded in the issue.)
+        assert_eq!(OPERATIONS_TOOLS.len(), 48);
+        let reads = OPERATIONS_TOOLS
+            .iter()
+            .filter(|t| is_read_op(t.strip_prefix("openbot.").unwrap()))
+            .count();
+        let writes = OPERATIONS_TOOLS
+            .iter()
+            .filter(|t| is_write_op(t.strip_prefix("openbot.").unwrap()))
+            .count();
+        assert_eq!((reads, writes), (22, 26));
+    }
+
+    fn routine_args(schedule: Value) -> Value {
+        json!({
+            "ownerKind": "agent", "ownerId": "a", "clientMessageId": TEST_UUID,
+            "changes": {
+                "name": "R", "instruction": "Do the check",
+                "timezone": "America/Mexico_City", "schedule": schedule,
+            },
+        })
+    }
+
+    #[test]
+    fn schedule_validation_matches_facade() {
+        // Good set from test_tools_and_schedules.
+        for schedule in [
+            json!({"kind": "hourly", "minute": 10}),
+            json!({"kind": "daily", "time": "09:40"}),
+            json!({"kind": "weekly", "weekday": 0, "time": "07:00"}),
+            json!({"kind": "monthly", "day": 31, "time": "02:10"}),
+            json!({"kind": "interval", "amount": 3, "unit": "minutes",
+                   "anchorAt": "2026-12-15T12:00:00Z"}),
+            json!({"kind": "once", "date": "2027-01-01", "time": "00:00"}),
+            json!({"kind": "custom", "expression": "0 5 * * *"}),
+            json!({"kind": "advanced", "months": [1, 2],
+                   "days": {"kind": "days-of-week", "days": [0, 2]},
+                   "time": {"kind": "every", "amount": 1, "unit": "hours"}}),
+        ] {
+            assert!(
+                validate_operation_args("create_routine", routine_args(schedule.clone())).is_ok(),
+                "{schedule}"
+            );
+        }
+        // Bad set from the same facade test.
+        for schedule in [
+            json!({"kind": "interval", "amount": 1, "unit": "minutes",
+                   "anchorAt": "2026-12-15T12:00:00Z"}),
+            json!({"kind": "daily", "time": "24:00"}),
+            json!({"kind": "once", "time": "12:00", "date": "2026-02-29"}),
+            json!({"kind": "hourly", "minute": 1, "checkScript": "not-allowed"}),
+        ] {
+            assert!(
+                validate_operation_args("create_routine", routine_args(schedule.clone())).is_err(),
+                "{schedule}"
+            );
+        }
+        // Bad IANA zone.
+        let mut args = routine_args(json!({"kind": "hourly", "minute": 1}));
+        args["changes"]["timezone"] = json!("Wrong/Zone");
+        let err = validate_operation_args("create_routine", args).unwrap_err();
+        assert!(err.to_string().contains("Use an IANA time zone"), "{err}");
+        // Interval floor message, verbatim.
+        let err = validate_operation_args(
+            "create_routine",
+            routine_args(json!({"kind": "interval", "amount": 2, "unit": "minutes",
+                                "anchorAt": "2026-12-15T12:00:00Z"})),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("The minimum interval is three minutes"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn patch_and_pairing_validation_matches_facade() {
+        // ProfilePatch(provider="x") and ProfilePatch(access="full")
+        // and RoutinePatch() all raise in the facade test.
+        let profile = |changes: Value| {
+            validate_operation_args(
+                "update_agent_profile",
+                json!({"agentId": "a", "clientMessageId": TEST_UUID,
+                       "reviewDigest": "a".repeat(64), "changes": changes}),
+            )
+        };
+        let err = profile(json!({"provider": "x"})).unwrap_err();
+        assert!(
+            err.to_string().contains("Specify both provider and model"),
+            "{err}"
+        );
+        assert!(profile(json!({"access": "full"})).is_err());
+        assert!(profile(json!({"provider": "x", "model": "m"})).is_ok());
+        let err = validate_operation_args(
+            "update_routine",
+            json!({"ownerKind": "agent", "ownerId": "a", "routineId": "r",
+                   "clientMessageId": TEST_UUID, "reviewDigest": "a".repeat(64),
+                   "changes": {}}),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Supply at least one change"),
+            "{err}"
+        );
+        // create_agent provider/model pairing, same facade message.
+        let err = validate_operation_args(
+            "create_agent",
+            json!({"clientMessageId": TEST_UUID, "name": "New", "description": "",
+                   "initialMessage": "hi", "provider": "x", "model": null}),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Specify both provider and model"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn operation_validators_match_facade_rules() {
+        // answer_question: duplicate question ids and the total cap.
+        let answer = |answers: Value| {
+            validate_operation_args(
+                "answer_question",
+                json!({"agentId": "a", "pendingId": 8, "clientMessageId": TEST_UUID,
+                       "reviewDigest": "a".repeat(64), "answers": answers}),
+            )
+        };
+        let ok = answer(json!([{"question_id": "q", "choices": ["fixture-answer"]}])).unwrap();
+        assert_eq!(ok["answers"], json!({"q": ["fixture-answer"]}));
+        let err = answer(json!([
+            {"question_id": "q", "choices": ["one"]},
+            {"question_id": "q", "choices": ["two"]},
+        ]))
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Duplicate question or answers too long"),
+            "{err}"
+        );
+        // control_queued_message field/action pairing.
+        let queued = |extra: Value| {
+            let mut base = json!({"agentId": "a", "deliveryId": "d",
+                                  "clientMessageId": TEST_UUID, "action": "cancel",
+                                  "text": null, "expectedTurnId": null});
+            base.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            validate_operation_args("control_queued_message", base)
+        };
+        assert!(queued(json!({})).is_ok());
+        assert!(queued(json!({"action": "steer", "expectedTurnId": "t"})).is_ok());
+        let err = queued(json!({"action": "steer"})).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Supply only the fields for the selected queue action"),
+            "{err}"
+        );
+        assert!(queued(json!({"action": "update"})).is_err());
+        // reorder_queue duplicates.
+        let err = validate_operation_args(
+            "reorder_queue",
+            json!({"agentId": "a", "clientMessageId": TEST_UUID,
+                   "deliveryIds": ["d1", "d1"]}),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Duplicate delivery IDs"), "{err}");
+        // control_channel_task recipient rule.
+        let err = validate_operation_args(
+            "control_channel_task",
+            json!({"channelId": "room", "taskId": "t", "clientMessageId": TEST_UUID,
+                   "expectedRevision": 2, "action": "reassign",
+                   "recipientAgentId": null, "beforeSequence": null}),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Specify a recipient only for reassignment"),
+            "{err}"
+        );
+        // create_channel lead/membership rule.
+        let err = validate_operation_args(
+            "create_channel",
+            json!({"clientMessageId": TEST_UUID, "name": "N", "title": "T",
+                   "instructions": "", "members": ["a", "b"], "leadAgentId": "c"}),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Expected distinct members including the lead"),
+            "{err}"
+        );
+        // Channel routines cannot set runIn (create + update).
+        let err = validate_operation_args(
+            "create_routine",
+            json!({"ownerKind": "channel", "ownerId": "room",
+                   "clientMessageId": TEST_UUID,
+                   "changes": {"name": "R", "instruction": "Do it",
+                               "timezone": "America/Mexico_City",
+                               "schedule": {"kind": "daily", "time": "09:00"},
+                               "runIn": "chat"}}),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Channel routines cannot set runIn"),
+            "{err}"
+        );
+        // read_message_page: a task page needs its message ID cursor.
+        let err = validate_operation_args(
+            "read_message_page",
+            json!({"agentId": "a", "taskId": "t", "before": null, "limit": 25}),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Supply a task message ID from read_messages"),
+            "{err}"
+        );
+        // Broadcast text bound is 7990 after stripping (facade type).
+        let broadcast = |text: String| {
+            validate_operation_args(
+                "broadcast_channel_message",
+                json!({"channelId": "room", "clientMessageId": TEST_UUID,
+                       "expectedRevision": 2, "text": text}),
+            )
+        };
+        assert!(broadcast("x".repeat(7990)).is_ok());
+        assert!(broadcast("x".repeat(7991)).is_err());
+        // UUID canonicalisation (change() sends str(UUID)): braces and
+        // upper case normalise; garbage refuses before any gate.
+        let out = validate_operation_args(
+            "start_thread",
+            json!({"agentId": "a", "clientMessageId": "{123E4567-E89B-42D3-A456-426614174000}",
+                   "text": "work"}),
+        )
+        .unwrap();
+        assert_eq!(out["clientMessageId"], json!(TEST_UUID));
+        assert!(
+            validate_operation_args(
+                "start_thread",
+                json!({"agentId": "a", "clientMessageId": "not-a-uuid", "text": "work"}),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn operation_registration_visibility_matches_facade() {
+        // operations.register: nothing registers without a granting
+        // host; inspect-only hosts register exactly the INSPECT set.
+        let policy = fixture_policy();
+        assert!(!any_host_visible(None, "list_attention"));
+        assert!(any_host_visible(Some(&policy), "list_attention"));
+        let two = Policy::from_json(
+            &json!({"hosts": {"two": {
+                "fingerprint": "d".repeat(64), "send_to": ["a"],
+                "channel_send_to": ["room"], "operations": {},
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            OPERATIONS_TOOLS
+                .iter()
+                .all(|t| !any_host_visible(Some(&two), t.strip_prefix("openbot.").unwrap()))
+        );
+        let three = &policy.hosts["three"];
+        assert!(INSPECT_OPS.iter().all(|op| visible(three, op)));
+        assert!(!visible(three, "start_thread"));
+    }
+
+    #[tokio::test]
+    async fn operation_reads_carry_query_shapes_and_enrichment() {
+        let dir = std::env::temp_dir().join(format!("openbot-ops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (module, scripted) = receipt_test_module(&dir, |_| Ok(json!({"version": "1"})));
+        // list_routines keeps ownerKind/ownerId (facade kwargs).
+        module
+            .run_operation(
+                "list_routines",
+                "one",
+                json!({"ownerKind": "channel", "ownerId": null, "offset": 0, "limit": 5}),
+            )
+            .await
+            .unwrap();
+        {
+            let calls = scripted.calls.lock().unwrap();
+            let query = calls.last().unwrap();
+            assert_eq!(query["ownerKind"], json!("channel"));
+            assert_eq!(query["op"], json!("list_routines"));
+        }
+        // read_routine maps the owner to agentId and drops ownerKind.
+        module
+            .run_operation(
+                "read_routine",
+                "one",
+                json!({"ownerKind": "agent", "ownerId": "a", "routineId": "r", "offset": 0}),
+            )
+            .await
+            .unwrap();
+        {
+            let calls = scripted.calls.lock().unwrap();
+            let query = calls.last().unwrap();
+            assert_eq!(query["agentId"], json!("a"));
+            assert!(query.get("ownerKind").is_none());
+        }
+        // get_host_status enrichment: inspect-only host sees exactly
+        // the INSPECT set in policyTools; the full host sees all 48.
+        let three = module
+            .run_operation("get_host_status", "three", json!({}))
+            .await
+            .unwrap();
+        let tools = three["policyTools"].as_array().unwrap();
+        assert_eq!(tools.len(), INSPECT_OPS.len());
+        assert!(
+            tools
+                .iter()
+                .all(|t| { INSPECT_OPS.contains(&t.as_str().unwrap_or_default()) })
+        );
+        let one = module
+            .run_operation("get_host_status", "one", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(one["policyTools"].as_array().unwrap().len(), 48);
+        // Denied read: policy gate fires, transport untouched.
+        let before = scripted.calls.lock().unwrap().len();
+        let err = module
+            .run_operation(
+                "list_attention",
+                "two",
+                json!({"agentId": null, "kind": null, "offset": 0, "limit": 30}),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Operation denied"), "{err}");
+        assert_eq!(scripted.calls.lock().unwrap().len(), before);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn operation_writes_are_receipted_scrubbed_and_never_retried() {
+        let dir = std::env::temp_dir().join(format!("openbot-opw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Facade-style fake peer: echoes Id fields + acceptance, plus a
+        // confidential payload the receipt must scrub.
+        let (module, scripted) = receipt_test_module(&dir, |query| {
+            let mut result = json!({
+                "accepted": true,
+                "operation": query["op"],
+                "payload": "fixture-confidential",
+            });
+            for (key, value) in query.as_object().unwrap() {
+                if key.ends_with("Id") {
+                    result[key] = value.clone();
+                }
+            }
+            if query["op"] == json!("start_thread") {
+                result["taskId"] = json!("t1");
+            }
+            Ok(result)
+        });
+        let args = json!({"agentId": "a", "clientMessageId": TEST_UUID, "text": "work"});
+        let receipt = module
+            .run_operation("start_thread", "one", args.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            receipt,
+            json!({"operation": "start_thread", "clientMessageId": TEST_UUID,
+                   "accepted": true, "agentId": "a", "taskId": "t1"})
+        );
+        // Replay returns the stored receipt with no second peer call.
+        let replay = module
+            .run_operation("start_thread", "one", args.clone())
+            .await
+            .unwrap();
+        assert_eq!(replay, receipt);
+        assert_eq!(scripted.calls.lock().unwrap().len(), 1);
+        // Same UUID, different inputs: conflict, still no new call.
+        let err = module
+            .run_operation(
+                "start_thread",
+                "one",
+                json!({"agentId": "a", "clientMessageId": TEST_UUID, "text": "other"}),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("already bound"), "{err}");
+        assert_eq!(scripted.calls.lock().unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+
+        // Wrong-target write (mirrors the facade's
+        // test_wrong_target_and_uncertain_write_are_never_retried):
+        // uncertain on the first call and on the retry, one peer call.
+        let dir2 = std::env::temp_dir().join(format!("openbot-opw2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        let (module2, scripted2) = receipt_test_module(&dir2, |query| {
+            Ok(json!({
+                "accepted": true,
+                "operation": query["op"],
+                "clientMessageId": query["clientMessageId"],
+                "agentId": "other",
+            }))
+        });
+        let args = json!({"agentId": "a", "pendingId": 7, "clientMessageId": TEST_UUID,
+                          "reviewDigest": "a".repeat(64), "decision": "accept"});
+        for _ in 0..2 {
+            let err = module2
+                .run_operation("respond_to_approval", "one", args.clone())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("uncertain"), "{err}");
+        }
+        assert_eq!(scripted2.calls.lock().unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir2).ok();
     }
 }
