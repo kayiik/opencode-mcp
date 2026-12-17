@@ -19,6 +19,11 @@ path = "src/lib.rs"
 # shipped opencode-only surface is unchanged; enable per deployment.
 knock = ["dep:hmac"]
 openbot = []
+# Muse wake / approval-answering surface (labelled stubs; see
+# docs/wake-verification.md). Separate from `knock` so the muse.chat /
+# approvals.answer tools and their scopes can be compiled in without the
+# knock webhook/MCP-Events delivery surface, and vice versa.
+muse = []
 
 [dependencies]
 anyhow = "1"

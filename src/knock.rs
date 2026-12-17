@@ -16,12 +16,14 @@
 //!   OpenAI's MCP Events docs (developers.openai.com/plugins/build/mcp-events,
 //!   fetched 2026-12-17); whether a given ChatGPT surface is eligible is
 //!   NOT proven by this module.
-//! - `muse-gadget-stub`: clearly-labelled stub. Muse's own local docs
-//!   (`~/docs/devices/gadget.md`) describe gadgets as devices Muse invokes
-//!   commands on; they document no inbound wake credential a self-hosted
-//!   service may hold, no pairing model for waking a chat, and no
-//!   multi-chat subscriber model. Until that is verified from Muse's
-//!   SDK/docs, delivery to this backend fails loudly instead of pretending.
+//! - `muse-gadget-stub`: clearly-labelled stub. The Gadget credential
+//!   model is now verified (SDK token `mgst_` + BLE pairing yields a
+//!   device refresh/access token pair; account-wide, no per-chat grant —
+//!   see `docs/wake-verification.md`), so the stub reason is no longer
+//!   "unverified": speaking to Muse needs a Noise XX + Link protocol
+//!   client in Rust (fancy, not built), and pairing/credential custody
+//!   is Abdul's decision. Delivery to this backend fails loudly instead
+//!   of pretending until both exist.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -852,9 +854,11 @@ impl KnockService {
                 }
             }
             BACKEND_MUSE_GADGET_STUB => Err(KnockError::Delivery(
-                "muse-gadget-stub: Muse wake credential model is unverified \
-                 (no documented inbound wake a self-hosted service may hold); \
-                 knock recorded, not delivered"
+                "muse-gadget-stub: backend not implemented — Gadget credential \
+                 model is verified (SDK token + BLE pairing, account-wide) \
+                 but the Noise XX + Link protocol client is not built and \
+                 pairing/custody is Abdul's decision; knock recorded, not \
+                 delivered"
                     .into(),
             )),
             other => Err(KnockError::Delivery(format!("unknown backend {other}"))),

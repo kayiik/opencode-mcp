@@ -140,14 +140,19 @@ impl Config {
             upstream_authorize_url: env("OPENCODE_MCP_UPSTREAM_AUTHORIZE_URL"),
             upstream_token_url: env("OPENCODE_MCP_UPSTREAM_TOKEN_URL"),
             upstream_jwks_uri: env("OPENCODE_MCP_UPSTREAM_JWKS_URI"),
-            // Safe default: knock/openbot scopes are NOT requested upstream
-            // until the operator creates the Authentik scope mappings for
-            // them (requesting an undefined scope can fail the whole
-            // upstream authorize). To let Authentik-issued tokens carry
-            // knock.send, create knock.send/knock.admin scope mappings
-            // emitting knock_send/knock_admin boolean claims, then set
-            // OPENCODE_MCP_UPSTREAM_SCOPES="openid opencode.use
-            // opencode.admin knock.send knock.admin offline_access".
+            // Safe default: knock/openbot/muse scopes are NOT requested
+            // upstream until the operator creates the Authentik scope
+            // mappings for them (requesting an undefined scope can fail
+            // the whole upstream authorize). To let Authentik-issued
+            // tokens carry knock.send, create knock.send/knock.admin
+            // scope mappings emitting knock_send/knock_admin boolean
+            // claims, then set OPENCODE_MCP_UPSTREAM_SCOPES="openid
+            // opencode.use opencode.admin knock.send knock.admin
+            // offline_access". Likewise muse.chat -> muse_chat boolean
+            // for agent subscribers, and approvals.answer ->
+            // approvals_answer boolean mapped ONLY for Abdul's own
+            // client/group, appended only when that client must hold it
+            // (docs/wake-verification.md, operator steps).
             upstream_scopes: env("OPENCODE_MCP_UPSTREAM_SCOPES")
                 .unwrap_or_else(|| "openid opencode.use opencode.admin offline_access".into()),
             trusted_issuers,

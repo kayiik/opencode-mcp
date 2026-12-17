@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 
 use crate::AppState;
 use crate::auth::{
-    SCOPE_ADMIN, SCOPE_KNOCK_ADMIN, SCOPE_KNOCK_SEND, SCOPE_OPENBOT, SCOPE_OPENBOT_ADMIN,
-    SCOPE_USE, issue_downstream_token, validate_issuer_jwt,
+    SCOPE_ADMIN, SCOPE_APPROVALS_ANSWER, SCOPE_KNOCK_ADMIN, SCOPE_KNOCK_SEND, SCOPE_MUSE_CHAT,
+    SCOPE_OPENBOT, SCOPE_OPENBOT_ADMIN, SCOPE_USE, issue_downstream_token, validate_issuer_jwt,
 };
 use crate::config::TrustedIssuer;
 use crate::db::{AuthCode, OAuthClient, PendingAuth, RefreshToken};
@@ -21,9 +21,12 @@ use crate::util::{
 };
 
 /// Scopes the OAuth facade can grant on this build: opencode always,
-/// knock/openbot only when those modules are compiled in. A scope is
+/// knock/openbot/muse only when those modules are compiled in. A scope is
 /// granted only when the upstream token is entitled to it (see callback);
-/// advertising it here never grants it by itself.
+/// advertising it here never grants it by itself. `approvals.answer` is
+/// advertised under feature `muse` so Abdul's client can request it, but
+/// it is granted only on explicit request plus upstream entitlement
+/// (`approvals_answer` boolean claim; see `grant_scopes`).
 fn facade_scopes() -> Vec<&'static str> {
     #[allow(unused_mut)]
     let mut scopes = vec![SCOPE_USE, SCOPE_ADMIN];
@@ -31,7 +34,34 @@ fn facade_scopes() -> Vec<&'static str> {
     scopes.extend([SCOPE_KNOCK_SEND, SCOPE_KNOCK_ADMIN]);
     #[cfg(feature = "openbot")]
     scopes.extend([SCOPE_OPENBOT, SCOPE_OPENBOT_ADMIN]);
+    #[cfg(feature = "muse")]
+    scopes.extend([SCOPE_MUSE_CHAT, SCOPE_APPROVALS_ANSWER]);
     scopes
+}
+
+/// Decide which facade scopes a downstream token carries: requested ∩
+/// entitled (module admin implies its use scope). No scope requested at
+/// all = every entitled scope (previous behaviour) — except
+/// `approvals.answer`, the human-only scope, which is never granted by
+/// omission: Abdul's client must ask for it explicitly, and the upstream
+/// token must be entitled to it.
+fn grant_scopes(requested: &[String], entitled_all: &[String]) -> Vec<String> {
+    let mut granted: Vec<String> = Vec::new();
+    for scope in facade_scopes() {
+        let entitled = entitled_all.iter().any(|s| s == scope)
+            || admin_of(scope).is_some_and(|admin| entitled_all.iter().any(|s| s == admin));
+        let requested = if scope == SCOPE_APPROVALS_ANSWER {
+            requested.iter().any(|s| s == scope)
+        } else {
+            requested.is_empty()
+                || requested.iter().any(|s| s == scope)
+                || admin_of(scope).is_some_and(|admin| requested.iter().any(|s| s == admin))
+        };
+        if entitled && requested {
+            granted.push(scope.to_string());
+        }
+    }
+    granted
 }
 
 /// Module admin scope implying `scope`, if any.
@@ -521,22 +551,10 @@ pub async fn callback(
             return redirect_with_error(&pending, "access_denied");
         }
     };
-    let granted_all = claims.scopes();
-    let mut granted: Vec<String> = Vec::new();
-    for scope in facade_scopes() {
-        let entitled = granted_all.iter().any(|s| s == scope)
-            || admin_of(scope).is_some_and(|admin| granted_all.iter().any(|s| s == admin));
-        // Requesting a module admin implies its use scope; requesting
-        // only knock.send must not also grant opencode.use. No scope
-        // requested at all = every entitled scope (previous behaviour).
-        let requested = pending.requested_scopes.is_empty()
-            || pending.requested_scopes.iter().any(|s| s == scope)
-            || admin_of(scope)
-                .is_some_and(|admin| pending.requested_scopes.iter().any(|s| s == admin));
-        if entitled && requested {
-            granted.push(scope.to_string());
-        }
-    }
+    // Requesting a module admin implies its use scope; requesting only
+    // knock.send must not also grant opencode.use, and approvals.answer
+    // is never granted unless explicitly requested (see grant_scopes).
+    let granted = grant_scopes(&pending.requested_scopes, &claims.scopes());
     if granted.is_empty() {
         return redirect_with_error(&pending, "access_denied");
     }
@@ -785,11 +803,10 @@ pub async fn token(
                     "unknown machine client",
                 );
             };
-            let allowed: Vec<String> = if machine.scopes.is_empty() {
-                vec![SCOPE_USE.into()]
-            } else {
-                machine.scopes.clone()
-            };
+            // allowed_scopes() strips approvals.answer unless the entry
+            // explicitly opts in ("approvals_answer": true) — agent
+            // machine clients cannot obtain it from the scope list alone.
+            let allowed: Vec<String> = machine.allowed_scopes();
             let requested: Vec<String> = form
                 .scope
                 .clone()
@@ -798,7 +815,13 @@ pub async fn token(
                 .map(|s| s.to_string())
                 .collect();
             let granted: Vec<String> = if requested.is_empty() {
-                allowed.clone()
+                // approvals.answer is never granted by omission, even to
+                // an explicitly opted-in machine client.
+                allowed
+                    .iter()
+                    .filter(|s| s.as_str() != SCOPE_APPROVALS_ANSWER)
+                    .cloned()
+                    .collect()
             } else {
                 requested
                     .iter()
@@ -844,4 +867,61 @@ pub fn urlencoding(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn grant_scopes_no_crossing() {
+        // Agent entitled to knock.send + muse.chat, requesting everything:
+        // approvals.answer and opencode scopes do not cross in.
+        let entitled = strings(&[SCOPE_KNOCK_SEND, SCOPE_MUSE_CHAT]);
+        let requested = strings(&[
+            SCOPE_KNOCK_SEND,
+            SCOPE_MUSE_CHAT,
+            SCOPE_APPROVALS_ANSWER,
+            SCOPE_USE,
+            SCOPE_ADMIN,
+        ]);
+        let granted = grant_scopes(&requested, &entitled);
+        #[cfg(feature = "muse")]
+        assert!(granted.iter().any(|s| s == SCOPE_MUSE_CHAT), "{granted:?}");
+        assert!(
+            !granted.iter().any(|s| s == SCOPE_APPROVALS_ANSWER),
+            "{granted:?}"
+        );
+        assert!(!granted.iter().any(|s| s == SCOPE_USE), "{granted:?}");
+        assert!(!granted.iter().any(|s| s == SCOPE_ADMIN), "{granted:?}");
+    }
+
+    #[cfg(feature = "muse")]
+    #[test]
+    fn approvals_granted_only_on_explicit_request_and_entitlement() {
+        let entitled = strings(&[SCOPE_USE, SCOPE_APPROVALS_ANSWER]);
+        // No scope requested: entitled scopes flow, approvals does not.
+        let granted = grant_scopes(&[], &entitled);
+        assert!(granted.iter().any(|s| s == SCOPE_USE), "{granted:?}");
+        assert!(
+            !granted.iter().any(|s| s == SCOPE_APPROVALS_ANSWER),
+            "{granted:?}"
+        );
+        // Explicit request + entitlement: granted (Abdul's client).
+        let granted = grant_scopes(&strings(&[SCOPE_APPROVALS_ANSWER]), &entitled);
+        assert_eq!(granted, strings(&[SCOPE_APPROVALS_ANSWER]));
+        // Explicit request without entitlement: not granted.
+        let granted = grant_scopes(&strings(&[SCOPE_APPROVALS_ANSWER]), &strings(&[SCOPE_USE]));
+        assert!(granted.is_empty(), "{granted:?}");
+        // muse.chat follows the normal pattern (entitled + requested).
+        let granted = grant_scopes(
+            &strings(&[SCOPE_MUSE_CHAT]),
+            &strings(&[SCOPE_MUSE_CHAT, SCOPE_APPROVALS_ANSWER]),
+        );
+        assert_eq!(granted, strings(&[SCOPE_MUSE_CHAT]));
+    }
 }

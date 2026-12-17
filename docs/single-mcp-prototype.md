@@ -1,4 +1,4 @@
-# Single MCP surface prototype (knock + openbot modules)
+# Single MCP surface prototype (knock + openbot + muse modules)
 
 Status: **prototype, feature-gated off by default.** Building without
 features produces exactly the previous opencode-only surface. Nothing here
@@ -6,8 +6,12 @@ is deployed; dual-run beside oc-mcp/ob-mcp is the migration path, no flag
 day.
 
 ```sh
-cargo build --features knock,openbot
+cargo build --features knock,openbot,muse
 ```
+
+Wake verification (Muse gadget credential, approval answering, Dot MCP
+Events eligibility), the credential-custody design, and the live-test
+runbooks live in [wake-verification.md](wake-verification.md).
 
 ## Why
 
@@ -124,13 +128,47 @@ untrusted: a knock wakes the subscriber, it does not command it.
     MCP-Events eligible. Tested here against a local mock callback
     only — do not claim the Dot loop is closed until a real
     subscription succeeds.
-- `muse-gadget-stub` — **stub, fails loudly.** Muse's own docs describe
-  gadgets as devices Muse invokes commands on; they document no inbound
-  wake credential a self-hosted service may hold, no pairing model for
-  waking a chat, and no multi-chat subscriber model. Verify the exact
-  Gadget Link credential model from Muse's SDK/docs before building this
-  backend; do not build on third-party README claims. Until then a knock
-  to this backend is recorded and reported `failed` with the reason.
+- `muse-gadget-stub` — **stub, fails loudly.** The Gadget credential
+  model is verified (SDK token `mgst_…` from gadgets.muse.ai + BLE
+  pairing — Settings → Devices → Developer mode → Allow community
+  devices, tap Allow — yields a device refresh/access token pair;
+  account-wide, no per-chat grant; see
+  [wake-verification.md](wake-verification.md)). The stub reason is
+  therefore no longer "unverified": speaking to Muse requires a Noise
+  XX + Link protocol client in Rust (fancy, not built), and
+  pairing/credential custody is Abdul's decision. Until both exist, a
+  knock to this backend is recorded and reported `failed` with that
+  reason. The browser-mint via private auth API must be avoided; BLE
+  pairing + transfer is the sanctioned-shaped path.
+
+## Muse module (`--features muse`) — labelled stubs
+
+Separate feature from `knock`, so this surface compiles in without the
+knock delivery surface and vice versa. Final tool/scope surface, stub
+backends (full rationale, custody design and runbooks in
+[wake-verification.md](wake-verification.md)):
+
+- `muse.chat` / `muse.events` (scope `muse.chat`, agent subscribers):
+  validate params (`message`, optional `session_id`, optional image
+  ≤ 2 MiB), audit-log, then fail loudly with a labelled stub error
+  (`stub_not_implemented`). A real backend needs the unbuilt Noise XX +
+  Link client plus Abdul's pairing/custody decision; nothing is sent
+  or subscribed.
+- `approvals.answer` (scope `approvals.answer`, **Abdul's authenticated
+  client only**): `approval_id` + `decision` (`allow_once|deny`;
+  `allow_always` always rejected). Backend unverified — evidence points
+  no (SDK surfaces `needs_approval` state only; decision in the Muse
+  app) — so it fails loudly (`stub_unverified`) and applies nothing.
+  The scope is never in a default/agent set, never implied by any
+  admin, stripped from static keys/machine clients without an explicit
+  `"approvals_answer": true` opt-in, and granted by the facade only on
+  explicit request + upstream entitlement. Hidden from `tools/list`
+  without the scope; denied attempts return 403.
+- Audit: every attempt (including scope-denied, invalid and
+  `allow_always`-rejected) writes a `muse_audit_log` SQLite row — who,
+  when, tool, outcome, session/approval id, decision, message
+  hash+length, never message text or secrets. Audit-or-fail: if the
+  row cannot be written, the call fails.
 
 ## OpenBot module (`--features openbot`) — scaffold
 
@@ -174,35 +212,48 @@ ported — no unpinned host calls.
 7. `opencode.*` tool-name aliases (existing bare names kept for client
    compatibility; aliasing is a deliberate later step).
 8. Authentik app + scopes for the merged surface (`openbot`,
-   `openbot.admin`, `knock.send`, `knock.admin` alongside `opencode.*`),
-   deployment stack, dual-run parity checks against live hosts.
+   `openbot.admin`, `knock.send`, `knock.admin`, `muse.chat`,
+   `approvals.answer` alongside `opencode.*`), deployment stack,
+   dual-run parity checks against live hosts.
 
 ## Scopes
 
 Per-module, no cross-module implication: `opencode.use`/`opencode.admin`,
-`knock.send`/`knock.admin`, `openbot`/`openbot.admin`. Module admin implies
-only its own module's use scope. `/mcp` accepts any surface scope;
-middleware step-up-challenges per tool, handlers re-check, `tools/list`
-hides other modules' tools. An agent token with `knock.send` +
-`opencode.use` can knock and steer; with neither it can do neither.
+`knock.send`/`knock.admin`, `openbot`/`openbot.admin`, `muse.chat`,
+`approvals.answer`. Module admin implies only its own module's use scope;
+no admin implies `muse.chat` or `approvals.answer`. `/mcp` accepts any
+surface scope; middleware step-up-challenges per tool, handlers re-check,
+`tools/list` hides other modules' tools. An agent token with `knock.send`
++ `opencode.use` can knock and steer; with neither it can do neither. An
+agent token with `knock.send` + `muse.chat` still cannot call
+`approvals.answer` (403, hidden, audit-logged) — that scope belongs to
+Abdul's authenticated client alone.
 
 Scope issuance: the OAuth facade advertises the compiled-in modules'
 scopes in PRM/AS `scopes_supported` (`knock.send`/`knock.admin` with
-`--features knock`, likewise openbot) and grants a requested scope only
-when the upstream token is entitled to it; requesting only `knock.send`
-does not also grant `opencode.use`. Entitlement comes from the upstream
-token: boolean Authentik scope-mapping claims (`knock_send`/`knock_admin`,
-same pattern as `opencode_use`/`opencode_admin`) are authoritative for
-all module scopes when present — an echoed-but-unentitled scope in the
-scope string does not survive. Deployment step (config, not code): the
-default `OPENCODE_MCP_UPSTREAM_SCOPES` deliberately does **not** request
-knock scopes upstream, because requesting a scope Authentik doesn't
-define can fail the whole authorize flow. Create `knock.send` /
-`knock.admin` scope mappings in Authentik emitting the `knock_send` /
-`knock_admin` boolean claims, then set
-`OPENCODE_MCP_UPSTREAM_SCOPES="openid opencode.use opencode.admin knock.send knock.admin offline_access"`.
-Static keys and machine clients can already carry `knock.send` in their
-configured scope lists.
+`--features knock`, likewise openbot, `muse.chat`/`approvals.answer`
+with `--features muse`) and grants a requested scope only when the
+upstream token is entitled to it; requesting only `knock.send` does not
+also grant `opencode.use`, and `approvals.answer` is never granted by
+omission — Abdul's client must request it explicitly (same rule for
+`client_credentials`). Entitlement comes from the upstream token:
+boolean Authentik scope-mapping claims (`knock_send`/`knock_admin`,
+`muse_chat`/`approvals_answer`, same pattern as
+`opencode_use`/`opencode_admin`) are authoritative for all module scopes
+when present — an echoed-but-unentitled scope in the scope string does
+not survive. Deployment step (config, not code): the default
+`OPENCODE_MCP_UPSTREAM_SCOPES` deliberately does **not** request
+knock/muse scopes upstream, because requesting a scope Authentik doesn't
+define can fail the whole authorize flow. Create the scope mappings in
+Authentik first (`approvals.answer` → `approvals_answer` mapped only for
+Abdul's own client/group), then extend
+`OPENCODE_MCP_UPSTREAM_SCOPES` accordingly, e.g.
+`"openid opencode.use opencode.admin knock.send knock.admin muse.chat approvals.answer offline_access"`.
+Static keys and machine clients can carry `knock.send`/`muse.chat` in
+their configured scope lists; `approvals.answer` there additionally
+requires the explicit `"approvals_answer": true` opt-in on that entry
+(agent entries must never set it). Operator checklist:
+[wake-verification.md](wake-verification.md).
 
 ## Configuration
 
@@ -213,13 +264,18 @@ configured scope lists.
 | `OPENCODE_MCP_KNOCK_RETRY_BASE_MS` | 1000 | delivery retry backoff base |
 | `OPENCODE_MCP_OPENBOT_PEER_BINARY` | — | path to `openbot-peer.mjs` |
 | `OPENCODE_MCP_OPENBOT_SESSION_CREDENTIAL_REF` | — | session token file in secrets dir |
-| `OPENCODE_MCP_UPSTREAM_SCOPES` | `openid opencode.use opencode.admin offline_access` | scopes requested upstream; add `knock.send knock.admin` only after the Authentik scope mappings exist (see Scopes) |
+| `OPENCODE_MCP_UPSTREAM_SCOPES` | `openid opencode.use opencode.admin offline_access` | scopes requested upstream; add `knock.send knock.admin muse.chat approvals.answer` only after the Authentik scope mappings exist (see Scopes) |
 
 ## What this prototype does not prove
 
-- Muse wake (stub; credential model unverified — see above).
+- Muse wake (stub; credential model verified, Noise XX + Link client
+  not built and pairing/custody undecided — see
+  [wake-verification.md](wake-verification.md)).
+- Approval answering (stub; unverified, evidence points no — disposable
+  pairing test in wake-verification.md settles it).
 - Dot/ChatGPT live MCP Events eligibility (wire shapes are implemented
-  per OpenAI's docs and mock-tested; no real subscription has run).
+  per OpenAI's docs and mock-tested; no real subscription has run —
+  live runbook in wake-verification.md).
 - OpenBot parity (scaffold + transport only; policy/tools/events unported).
 - Whether OpenBot agents can hold per-agent MCP client config + scoped
   tokens in their runtime (vs host-level only); if not, agents use

@@ -3,6 +3,8 @@ pub mod config;
 pub mod db;
 #[cfg(feature = "knock")]
 pub mod knock;
+#[cfg(feature = "muse")]
+pub mod muse_chat;
 pub mod oauth;
 #[cfg(feature = "openbot")]
 pub mod openbot;
@@ -45,6 +47,8 @@ pub struct AppState {
     pub knock: Arc<knock::KnockService>,
     #[cfg(feature = "openbot")]
     pub openbot: Arc<openbot::OpenBotModule>,
+    #[cfg(feature = "muse")]
+    pub muse: Arc<muse_chat::MuseService>,
 }
 
 impl AppState {
@@ -81,6 +85,8 @@ impl AppState {
                 max_attempts: 5,
             },
         )?;
+        #[cfg(feature = "muse")]
+        let muse = muse_chat::MuseService::new(db.clone())?;
         #[cfg(feature = "openbot")]
         let openbot = Arc::new(openbot::OpenBotModule {
             transport: config
@@ -103,6 +109,8 @@ impl AppState {
             knock,
             #[cfg(feature = "openbot")]
             openbot,
+            #[cfg(feature = "muse")]
+            muse,
         });
         state.seed_servers()?;
         Ok(state)
@@ -269,6 +277,12 @@ async fn auth_middleware(
             // reach opencode tools and vice versa. Handlers re-check.
             let required: Option<(&str, &str)> = if auth::ADMIN_TOOLS.contains(&tool_name) {
                 Some((auth::SCOPE_ADMIN, "opencode.admin opencode.use"))
+            } else if tool_name == "approvals.answer" {
+                // Human-only scope; no other scope (knock.send, muse.chat,
+                // any admin) crosses into it.
+                Some((auth::SCOPE_APPROVALS_ANSWER, "approvals.answer"))
+            } else if tool_name.starts_with("muse.") {
+                Some((auth::SCOPE_MUSE_CHAT, "muse.chat"))
             } else if tool_name.starts_with("knock.") {
                 Some((auth::SCOPE_KNOCK_SEND, "knock.send"))
             } else if tool_name.starts_with("openbot.") {
@@ -279,6 +293,22 @@ async fn auth_middleware(
             if let Some((scope, challenge_scope)) = required
                 && !auth_ctx.has(scope)
             {
+                // Muse-module attempts are audit-logged even when denied
+                // here, before the tool handler could run.
+                #[cfg(feature = "muse")]
+                if tool_name.starts_with("muse.") || tool_name == "approvals.answer" {
+                    let arguments = v
+                        .get("params")
+                        .and_then(|p| p.get("arguments"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    state.muse.audit_forbidden(
+                        &auth_ctx.principal(),
+                        auth_ctx.client_id.as_deref(),
+                        tool_name,
+                        &arguments,
+                    );
+                }
                 return challenge(
                     &state,
                     Some("insufficient_scope"),

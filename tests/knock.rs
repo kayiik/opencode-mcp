@@ -646,7 +646,8 @@ async fn rate_limit_and_gadget_stub() {
     let (status, v) = h.knock_post(Some(SENDER), envelope("musex", "rl2")).await;
     assert_eq!(status, 429, "{v}");
 
-    // Gadget stub: recorded, honestly not delivered.
+    // Gadget stub: recorded, honestly not delivered. Credential model is
+    // verified now; the stub reason is the unbuilt Noise/Link client.
     let h2 = spawn_harness(60).await;
     h2.tool(
         ALICE,
@@ -657,7 +658,10 @@ async fn rate_limit_and_gadget_stub() {
     let (status, v) = h2.knock_post(Some(SENDER), envelope("mused", "g1")).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(v["status"], "failed");
-    assert!(v["detail"].as_str().unwrap().contains("unverified"), "{v}");
+    let detail = v["detail"].as_str().unwrap();
+    assert!(detail.contains("not implemented"), "{v}");
+    assert!(detail.contains("Noise XX"), "{v}");
+    assert!(!detail.contains("unverified"), "{v}");
 }
 
 #[cfg(feature = "openbot")]

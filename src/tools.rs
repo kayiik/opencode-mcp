@@ -14,7 +14,10 @@ use serde_json::{Value, json};
 use crate::AppState;
 #[cfg(feature = "knock")]
 use crate::auth::SCOPE_KNOCK_ADMIN;
-use crate::auth::{AuthContext, SCOPE_ADMIN, SCOPE_KNOCK_SEND, SCOPE_OPENBOT, SCOPE_USE};
+use crate::auth::{
+    AuthContext, SCOPE_ADMIN, SCOPE_APPROVALS_ANSWER, SCOPE_KNOCK_SEND, SCOPE_MUSE_CHAT,
+    SCOPE_OPENBOT, SCOPE_USE,
+};
 use crate::db::ServerRecord;
 use crate::opencode::{
     Credential, OcError, normalize_server_url, project_message, read_credential, sanitize_agents,
@@ -271,6 +274,8 @@ impl OpenCodeMcp {
         tool_router.merge(Self::knock_tool_router());
         #[cfg(feature = "openbot")]
         tool_router.merge(Self::openbot_tool_router());
+        #[cfg(feature = "muse")]
+        tool_router.merge(Self::muse_tool_router());
         OpenCodeMcp { state, tool_router }
     }
 
@@ -388,6 +393,60 @@ pub struct LabelParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct OpenBotHostParams {
     pub host_id: String,
+}
+
+#[cfg(feature = "muse")]
+fn muse_err(e: crate::muse_chat::MuseError) -> McpError {
+    let code = match e.kind() {
+        "invalid_params" | "decision_not_allowed" => ErrorCode::INVALID_PARAMS,
+        _ => ErrorCode::INTERNAL_ERROR,
+    };
+    McpError::new(code, e.to_string(), Some(crate::muse_chat::error_data(&e)))
+}
+
+#[cfg(feature = "muse")]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MuseChatParams {
+    /// Message to deliver to the Muse session (stub: validated and
+    /// audit-logged, never sent — backend not implemented)
+    pub message: String,
+    /// Target Muse session id; omitted would mean the account's main
+    /// chat on a real backend, which callers should avoid by default
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Optional image attachment (<= 2 MiB decoded)
+    #[serde(default)]
+    pub image: Option<MuseImageParams>,
+}
+
+#[cfg(feature = "muse")]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MuseImageParams {
+    /// image/png | image/jpeg | image/gif | image/webp
+    pub media_type: String,
+    /// Standard base64 of the image bytes (never a URL or credential)
+    pub data_base64: String,
+}
+
+#[cfg(feature = "muse")]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MuseEventsParams {
+    /// Muse session whose replies would be subscribed to (stub)
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[cfg(feature = "muse")]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalsAnswerParams {
+    /// Approval card id to answer (stub: audited, never applied)
+    pub approval_id: String,
+    /// allow_once | deny. allow_always is always rejected.
+    pub decision: String,
 }
 
 #[tool_router]
@@ -1411,6 +1470,116 @@ impl OpenCodeMcp {
     }
 }
 
+#[cfg(feature = "muse")]
+#[tool_router(router = muse_tool_router)]
+impl OpenCodeMcp {
+    // ---------- muse module (feature "muse"): labelled stubs ----------
+    #[tool(
+        name = "muse.chat",
+        description = "STUB (backend not implemented): send a message to a Muse session. Requires muse.chat scope. Validates and audit-logs the attempt, then fails loudly — a real backend needs an unbuilt Noise XX + Link protocol client plus Abdul's pairing/custody decision. No message is sent."
+    )]
+    async fn muse_chat(
+        &self,
+        Parameters(p): Parameters<MuseChatParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = auth_of(&ctx);
+        // Middleware normally 403s first (and audits the denial); the
+        // handler check is defence in depth (e.g. loopback dev mode,
+        // which never holds approvals.answer) and audits likewise.
+        if !auth.has(SCOPE_MUSE_CHAT) {
+            self.state.muse.audit_forbidden(
+                &auth.principal(),
+                auth.client_id.as_deref(),
+                "muse.chat",
+                &json!({"message": p.message, "session_id": p.session_id}),
+            );
+            require(&auth, SCOPE_MUSE_CHAT)?;
+        }
+        let params = crate::muse_chat::ChatParams {
+            message: p.message,
+            session_id: p.session_id,
+            image: p.image.map(|i| crate::muse_chat::ImageParams {
+                media_type: i.media_type,
+                data_base64: i.data_base64,
+            }),
+        };
+        match self
+            .state
+            .muse
+            .chat(&auth.principal(), auth.client_id.as_deref(), &params)
+        {
+            Ok(v) => ok(v),
+            Err(e) => Err(muse_err(e)),
+        }
+    }
+
+    #[tool(
+        name = "muse.events",
+        description = "STUB (backend not implemented): subscribe to Muse session reply events. Requires muse.chat scope. Validates and audit-logs the attempt, then fails loudly; nothing is subscribed."
+    )]
+    async fn muse_events(
+        &self,
+        Parameters(p): Parameters<MuseEventsParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = auth_of(&ctx);
+        if !auth.has(SCOPE_MUSE_CHAT) {
+            self.state.muse.audit_forbidden(
+                &auth.principal(),
+                auth.client_id.as_deref(),
+                "muse.events",
+                &json!({"session_id": p.session_id}),
+            );
+            require(&auth, SCOPE_MUSE_CHAT)?;
+        }
+        let params = crate::muse_chat::EventsParams {
+            session_id: p.session_id,
+        };
+        match self
+            .state
+            .muse
+            .events(&auth.principal(), auth.client_id.as_deref(), &params)
+        {
+            Ok(v) => ok(v),
+            Err(e) => Err(muse_err(e)),
+        }
+    }
+
+    #[tool(
+        name = "approvals.answer",
+        description = "STUB (backend unverified): answer a Muse approval card with allow_once or deny (allow_always always rejected). Requires the human-only approvals.answer scope, held only by Abdul's authenticated client — agent scopes never cross into it. Audit-logged; no decision is applied."
+    )]
+    async fn approvals_answer(
+        &self,
+        Parameters(p): Parameters<ApprovalsAnswerParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = auth_of(&ctx);
+        if !auth.has(SCOPE_APPROVALS_ANSWER) {
+            self.state.muse.audit_forbidden(
+                &auth.principal(),
+                auth.client_id.as_deref(),
+                "approvals.answer",
+                &json!({"approval_id": p.approval_id, "decision": p.decision}),
+            );
+            require(&auth, SCOPE_APPROVALS_ANSWER)?;
+        }
+        let params = crate::muse_chat::ApprovalParams {
+            approval_id: p.approval_id,
+            decision: p.decision,
+        };
+        match self
+            .state
+            .muse
+            .answer_approval(&auth.principal(), auth.client_id.as_deref(), &params)
+        {
+            Ok(v) => ok(v),
+            Err(e) => Err(muse_err(e)),
+        }
+    }
+}
+
 impl OpenCodeMcp {
     #[allow(clippy::too_many_arguments)]
     async fn submit(
@@ -1528,8 +1697,12 @@ impl ServerHandler for OpenCodeMcp {
                  passwords are never passed through MCP (credential_ref only). \
                  knock.* tools (knock.send scope) wake named subscribers; a \
                  receipt means delivered, not answered. openbot.* tools \
-                 (openbot scope) are a prototype scaffold. Per-module scopes \
-                 do not cross modules.",
+                 (openbot scope) are a prototype scaffold. muse.chat / \
+                 muse.events (muse.chat scope) and approvals.answer \
+                 (human-only approvals.answer scope) are labelled stubs: \
+                 they validate and audit-log, then fail loudly without \
+                 sending or deciding anything. Per-module scopes do not \
+                 cross modules.",
             )
     }
 
@@ -1552,6 +1725,12 @@ impl ServerHandler for OpenCodeMcp {
         }
         if !auth.has(SCOPE_OPENBOT) {
             tools.retain(|t| !t.name.starts_with("openbot."));
+        }
+        if !auth.has(SCOPE_MUSE_CHAT) {
+            tools.retain(|t| !t.name.starts_with("muse."));
+        }
+        if !auth.has(SCOPE_APPROVALS_ANSWER) {
+            tools.retain(|t| t.name.as_ref() != "approvals.answer");
         }
         Ok(ListToolsResult {
             tools,

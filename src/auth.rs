@@ -19,6 +19,17 @@ pub const SCOPE_KNOCK_SEND: &str = "knock.send";
 pub const SCOPE_KNOCK_ADMIN: &str = "knock.admin";
 pub const SCOPE_OPENBOT: &str = "openbot";
 pub const SCOPE_OPENBOT_ADMIN: &str = "openbot.admin";
+/// Agent-subscriber scope for the muse module (`muse.chat`/`muse.events`,
+/// feature `muse`). Distinct from Abdul's own client: holding it never
+/// implies `approvals.answer`, and no module admin implies it.
+pub const SCOPE_MUSE_CHAT: &str = "muse.chat";
+/// Human-only scope for `approvals.answer` (feature `muse`). Granted only
+/// to Abdul's authenticated client: never in a default/agent scope set,
+/// never implied by any admin scope, and stripped from static keys /
+/// machine clients unless that entry explicitly opts in with
+/// `"approvals_answer": true` (see `check_static_key`). The facade also
+/// requires it to be explicitly requested, never granted by omission.
+pub const SCOPE_APPROVALS_ANSWER: &str = "approvals.answer";
 /// Any of these scopes may reach /mcp on the single surface; per-tool
 /// checks then enforce the module scope a tool actually needs.
 pub const SURFACE_SCOPES: &[&str] = &[
@@ -28,6 +39,8 @@ pub const SURFACE_SCOPES: &[&str] = &[
     SCOPE_KNOCK_ADMIN,
     SCOPE_OPENBOT,
     SCOPE_OPENBOT_ADMIN,
+    SCOPE_MUSE_CHAT,
+    SCOPE_APPROVALS_ANSWER,
 ];
 
 #[derive(Debug, Clone)]
@@ -60,7 +73,14 @@ impl AuthContext {
         AuthContext {
             subject: "dev".into(),
             client_id: None,
-            scopes: SURFACE_SCOPES.iter().map(|s| s.to_string()).collect(),
+            // Loopback dev mode gets every module scope except the
+            // human-only approvals.answer: that scope is only ever held
+            // by Abdul's authenticated client, never by a default set.
+            scopes: SURFACE_SCOPES
+                .iter()
+                .filter(|s| **s != SCOPE_APPROVALS_ANSWER)
+                .map(|s| s.to_string())
+                .collect(),
             issuer: "dev".into(),
         }
     }
@@ -104,6 +124,10 @@ pub struct Claims {
     pub openbot: Option<bool>,
     #[serde(default)]
     pub openbot_admin: Option<bool>,
+    #[serde(default)]
+    pub muse_chat: Option<bool>,
+    #[serde(default)]
+    pub approvals_answer: Option<bool>,
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
 }
@@ -133,7 +157,12 @@ impl Claims {
         // requested-but-unentitled `knock.send` must not survive just
         // because only the opencode mappings emit booleans. Operators
         // enabling a module add its boolean claim mapping (knock_send /
-        // knock_admin, openbot / openbot_admin) alongside the scope.
+        // knock_admin, openbot / openbot_admin, muse_chat /
+        // approvals_answer) alongside the scope. approvals_answer in
+        // particular must be mapped only for Abdul's own client/group:
+        // when any entitlement claim is present, an echoed
+        // approvals.answer in the scope string does not survive without
+        // approvals_answer=true.
         let entitlements = [
             (SCOPE_USE, self.opencode_use),
             (SCOPE_ADMIN, self.opencode_admin),
@@ -141,6 +170,8 @@ impl Claims {
             (SCOPE_KNOCK_ADMIN, self.knock_admin),
             (SCOPE_OPENBOT, self.openbot),
             (SCOPE_OPENBOT_ADMIN, self.openbot_admin),
+            (SCOPE_MUSE_CHAT, self.muse_chat),
+            (SCOPE_APPROVALS_ANSWER, self.approvals_answer),
         ];
         if entitlements.iter().any(|(_, v)| v.is_some()) {
             out.retain(|s| !SURFACE_SCOPES.contains(&s.as_str()));
@@ -432,6 +463,12 @@ pub struct StaticKey {
     pub key_sha256: String,
     #[serde(default)]
     pub scopes: Vec<String>,
+    /// Explicit opt-in required before `approvals.answer` in `scopes` is
+    /// honoured. Agent keys must never set this; it exists only so
+    /// Abdul's own client can be configured deliberately, in two places,
+    /// rather than by a stray scope string in an agent key entry.
+    #[serde(default)]
+    pub approvals_answer: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -440,6 +477,38 @@ pub struct MachineClient {
     pub secret_sha256: String,
     #[serde(default)]
     pub scopes: Vec<String>,
+    /// Same explicit opt-in as `StaticKey::approvals_answer`: without it,
+    /// `approvals.answer` is stripped from this client's allowed scopes.
+    /// Machine clients are agents; leave this unset for them.
+    #[serde(default)]
+    pub approvals_answer: bool,
+}
+
+impl MachineClient {
+    /// Scopes this client may actually be granted (empty config = use
+    /// only; approvals.answer only with the explicit opt-in flag).
+    pub fn allowed_scopes(&self) -> Vec<String> {
+        let scopes = if self.scopes.is_empty() {
+            vec![SCOPE_USE.into()]
+        } else {
+            self.scopes.clone()
+        };
+        strip_unopted_approvals(scopes, self.approvals_answer)
+    }
+}
+
+/// Remove `approvals.answer` unless the operator explicitly opted this
+/// credential in. The scope string alone never grants it on a static key
+/// or machine client.
+pub fn strip_unopted_approvals(scopes: Vec<String>, opted_in: bool) -> Vec<String> {
+    if opted_in {
+        scopes
+    } else {
+        scopes
+            .into_iter()
+            .filter(|s| s != SCOPE_APPROVALS_ANSWER)
+            .collect()
+    }
 }
 
 pub fn load_static_keys(path: Option<&Path>) -> Vec<StaticKey> {
@@ -471,11 +540,14 @@ pub fn check_static_key(keys: &[StaticKey], presented: &str) -> Option<AuthConte
             return Some(AuthContext {
                 subject: format!("static:{}", k.name),
                 client_id: Some(k.name.clone()),
-                scopes: if k.scopes.is_empty() {
-                    vec![SCOPE_USE.into()]
-                } else {
-                    k.scopes.clone()
-                },
+                scopes: strip_unopted_approvals(
+                    if k.scopes.is_empty() {
+                        vec![SCOPE_USE.into()]
+                    } else {
+                        k.scopes.clone()
+                    },
+                    k.approvals_answer,
+                ),
                 issuer: "static".into(),
             });
         }
@@ -554,5 +626,122 @@ mod tests {
             "opencode_use": true, "opencode_admin": false,
         }));
         assert!(!c.scopes().iter().any(|s| s == SCOPE_KNOCK_SEND));
+    }
+
+    #[test]
+    fn muse_and_approvals_entitlements_authoritative() {
+        // Agent token: knock.send + muse.chat entitled, approvals not.
+        // The echoed approvals.answer in the scope string must not survive.
+        let c = claims(json!({
+            "iss": "i", "sub": "agent",
+            "scope": "knock.send muse.chat approvals.answer",
+            "knock_send": true, "muse_chat": true, "approvals_answer": false,
+        }));
+        let scopes = c.scopes();
+        assert!(scopes.iter().any(|s| s == SCOPE_KNOCK_SEND), "{scopes:?}");
+        assert!(scopes.iter().any(|s| s == SCOPE_MUSE_CHAT), "{scopes:?}");
+        assert!(
+            !scopes.iter().any(|s| s == SCOPE_APPROVALS_ANSWER),
+            "{scopes:?}"
+        );
+
+        // Only opencode booleans present: echoed muse/approvals stripped.
+        let c = claims(json!({
+            "iss": "i", "sub": "s", "scope": "opencode.use muse.chat approvals.answer",
+            "opencode_use": true, "opencode_admin": false,
+        }));
+        let scopes = c.scopes();
+        assert!(!scopes.iter().any(|s| s == SCOPE_MUSE_CHAT), "{scopes:?}");
+        assert!(
+            !scopes.iter().any(|s| s == SCOPE_APPROVALS_ANSWER),
+            "{scopes:?}"
+        );
+
+        // Abdul's client: approvals_answer=true is what grants the scope.
+        let c = claims(json!({
+            "iss": "i", "sub": "abdul", "scope": "approvals.answer",
+            "approvals_answer": true,
+        }));
+        assert!(
+            c.scopes().iter().any(|s| s == SCOPE_APPROVALS_ANSWER),
+            "{:?}",
+            c.scopes()
+        );
+    }
+
+    #[test]
+    fn approvals_never_implied_and_not_in_dev() {
+        for scopes in [
+            vec![SCOPE_KNOCK_SEND, SCOPE_MUSE_CHAT],
+            vec![SCOPE_KNOCK_ADMIN],
+            vec![SCOPE_ADMIN],
+            vec![SCOPE_OPENBOT_ADMIN],
+            vec![SCOPE_MUSE_CHAT],
+        ] {
+            let ctx = AuthContext {
+                subject: "agent".into(),
+                client_id: None,
+                scopes: scopes.iter().map(|s| s.to_string()).collect(),
+                issuer: "i".into(),
+            };
+            assert!(!ctx.has(SCOPE_APPROVALS_ANSWER), "{scopes:?}");
+        }
+        assert!(!AuthContext::dev().has(SCOPE_APPROVALS_ANSWER));
+        assert!(AuthContext::dev().has(SCOPE_MUSE_CHAT));
+    }
+
+    #[test]
+    fn static_key_approvals_needs_explicit_opt_in() {
+        let key = |approvals_answer: bool| StaticKey {
+            name: "agent".into(),
+            key_sha256: sha256_hex("agent-key"),
+            scopes: vec![
+                SCOPE_KNOCK_SEND.into(),
+                SCOPE_MUSE_CHAT.into(),
+                SCOPE_APPROVALS_ANSWER.into(),
+            ],
+            approvals_answer,
+        };
+        // Scope string alone on an agent key: stripped.
+        let ctx = check_static_key(&[key(false)], "agent-key").unwrap();
+        assert!(ctx.has(SCOPE_KNOCK_SEND) && ctx.has(SCOPE_MUSE_CHAT));
+        assert!(!ctx.has(SCOPE_APPROVALS_ANSWER));
+        // Explicit two-place opt-in (Abdul's own client): honoured.
+        let ctx = check_static_key(&[key(true)], "agent-key").unwrap();
+        assert!(ctx.has(SCOPE_APPROVALS_ANSWER));
+        // Default (empty) static key scopes never include approvals.
+        let ctx = check_static_key(
+            &[StaticKey {
+                name: "plain".into(),
+                key_sha256: sha256_hex("plain-key"),
+                scopes: Vec::new(),
+                approvals_answer: false,
+            }],
+            "plain-key",
+        )
+        .unwrap();
+        assert_eq!(ctx.scopes, vec![SCOPE_USE.to_string()]);
+    }
+
+    #[test]
+    fn machine_client_approvals_needs_explicit_opt_in() {
+        let machine = |approvals_answer: bool| MachineClient {
+            client_id: "agent".into(),
+            secret_sha256: sha256_hex("secret"),
+            scopes: vec![SCOPE_MUSE_CHAT.into(), SCOPE_APPROVALS_ANSWER.into()],
+            approvals_answer,
+        };
+        assert!(
+            !machine(false)
+                .allowed_scopes()
+                .iter()
+                .any(|s| s == SCOPE_APPROVALS_ANSWER)
+        );
+        assert!(
+            machine(true)
+                .allowed_scopes()
+                .iter()
+                .any(|s| s == SCOPE_APPROVALS_ANSWER)
+        );
     }
 }
