@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Regenerate the vendored OpenBot peer runtime under peer/ from the
+# facade project (xibodev/openbot-infra, mcp/). The facade build pins
+# everything that matters: upstream openbot tag + commit and Bun version
+# in openbot-infra/release.mjs, node-datachannel 0.33.6 enforced by its
+# packager. Requires: a checkout of openbot-infra, node, and the exact
+# Bun version release.mjs demands (it refuses any other).
+#
+# Usage: scripts/build-peer-bundle.sh /path/to/openbot-infra
+set -euo pipefail
+infra="${1:?usage: build-peer-bundle.sh /path/to/openbot-infra}"
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+(cd "$infra/mcp" && node build.mjs)
+(cd "$infra/mcp" && node package.mjs "$work/package")
+
+rm -rf "$repo/peer"
+mkdir -p "$repo/peer"
+cp "$work/package/.build/openbot-peer.mjs" "$repo/peer/openbot-peer.mjs"
+cp -r "$work/package/node_modules" "$repo/peer/node_modules"
+cp "$work/package/UPSTREAM" "$repo/peer/UPSTREAM"
+printf 'self-test' | node "$repo/peer/openbot-peer.mjs" | grep -F '"ready":true' >/dev/null
+echo "peer bundle regenerated from upstream $(cat "$repo/peer/UPSTREAM")"

@@ -36,6 +36,8 @@ jobs:
         run: bash scripts/probe-knock-image.sh "ghcr.io/kayiik/opencode-mcp:sha-$GITHUB_SHA"
       - name: Probe openbot catalog and policy-gated visibility
         run: bash scripts/probe-openbot-image.sh "ghcr.io/kayiik/opencode-mcp:sha-$GITHUB_SHA"
+      - name: Probe OpenBot peer sidecar starts in the image
+        run: bash scripts/probe-peer-image.sh "ghcr.io/kayiik/opencode-mcp:sha-$GITHUB_SHA"
       - name: Publish immutable tag and verify package
         env:
           GH_TOKEN: ${{ github.token }}
