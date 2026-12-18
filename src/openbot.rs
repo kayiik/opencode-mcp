@@ -1838,9 +1838,34 @@ async fn watch_framed_call(
         }
         outcome
     };
-    let packet = tokio::time::timeout(config.call_timeout, call)
-        .await
-        .map_err(|_| OpenBotError::Unavailable("peer call timed out".into()))??;
+    let packet = match tokio::time::timeout(config.call_timeout, call).await {
+        Ok(packet) => packet?,
+        Err(_) => {
+            // Distinguish the production failure mode that motivated
+            // this: the budget died in the readiness wait because the
+            // watch peer never connected (no first snapshot). A call
+            // that was written but unanswered is a different fault.
+            if !*state.ready.borrow() {
+                let host = command
+                    .get("hostId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                tracing::warn!(
+                    "openbot framed call for host {host} failed: watch peer not ready \
+                     (no snapshot received) within {:?}",
+                    config.call_timeout
+                );
+                return Err(OpenBotError::Unavailable(format!(
+                    "openbot peer not ready for host {host}: watch not connected"
+                )));
+            }
+            tracing::warn!(
+                "openbot framed call timed out after {:?}",
+                config.call_timeout
+            );
+            return Err(OpenBotError::Unavailable("peer call timed out".into()));
+        }
+    };
     decode_answer(&packet)
 }
 
@@ -2013,14 +2038,22 @@ async fn watch_run_stream(
     host: &str,
 ) -> bool {
     let config = &deps.config;
-    let Ok(token) = (deps.session)() else {
-        return false;
+    let token = match (deps.session)() {
+        Ok(token) => token,
+        Err(e) => {
+            tracing::warn!("openbot watch for host {host} cannot start: session read failed: {e}");
+            return false;
+        }
     };
     let watch_line = json!({
         "op": "watch", "hostId": host, "token": token, "fingerprint": state.pin,
     });
-    let Ok(mut session) = deps.connector.connect(&watch_line).await else {
-        return false;
+    let mut session = match deps.connector.connect(&watch_line).await {
+        Ok(session) => session,
+        Err(e) => {
+            tracing::warn!("openbot watch for host {host} cannot start: peer connect failed: {e}");
+            return false;
+        }
     };
     let mut reader = tokio::io::BufReader::new(&mut session.reader);
     let mut connected = false;
@@ -2036,14 +2069,35 @@ async fn watch_run_stream(
         };
         let size = match read {
             Ok(Ok(size)) => size,
-            _ => break 'read,
+            Ok(Err(e)) => {
+                tracing::warn!("openbot watch stream for host {host} ended: read failed: {e}");
+                break 'read;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "openbot watch stream for host {host} ended: no line within {:?} (connected={connected})",
+                    config.read_timeout
+                );
+                break 'read;
+            }
         };
         if size == 0 || line.len() > WATCH_MAX_LINE {
+            tracing::warn!(
+                "openbot watch stream for host {host} ended: {} (connected={connected})",
+                if size == 0 {
+                    "peer closed the stream"
+                } else {
+                    "oversized line"
+                }
+            );
             break 'read;
         }
         let packet: Value = match serde_json::from_str(line.trim_end()) {
             Ok(packet) => packet,
-            Err(_) => break 'read,
+            Err(_) => {
+                tracing::warn!("openbot watch stream for host {host} ended: unparseable line");
+                break 'read;
+            }
         };
         if let Some(reply_to) = packet.get("replyTo").and_then(|v| v.as_str()) {
             let mut slot = state.pending.lock().await;
@@ -2058,7 +2112,12 @@ async fn watch_run_stream(
         let changes =
             match apply_snapshot(&deps.store, &deps.status, host, &state.pin, &packet, now) {
                 Ok(changes) => changes,
-                Err(_) => break 'read,
+                Err(e) => {
+                    tracing::warn!(
+                        "openbot watch stream for host {host} ended: snapshot rejected: {e}"
+                    );
+                    break 'read;
+                }
             };
         if !connected {
             // The facade publishes the pipe and readiness only
@@ -2066,6 +2125,7 @@ async fn watch_run_stream(
             *state.writer.lock().await = session.writer.take();
             state.set_ready(true);
             connected = true;
+            tracing::info!("openbot watch connected for host {host} (first snapshot recorded)");
         }
         if let Some(sink) = &deps.sink {
             for change in &changes {
@@ -2281,16 +2341,33 @@ impl OpenBotModule {
     /// already running or when there is no Tokio runtime to spawn
     /// into (unit-test construction outside a runtime).
     pub fn start_watch(&self) {
+        // Every gate outcome is logged: the pre-fix build returned
+        // silently on each of these, which made a dark watch
+        // invisible in production logs (issue #14).
         let (Some(binary), Some(policy), Some(store)) = (
             self.peer_binary.clone(),
             self.policy.clone(),
             self.store.clone(),
         ) else {
+            tracing::info!(
+                "openbot watch not started: peer_binary={} policy={} store={}",
+                self.peer_binary.is_some(),
+                self.policy.is_some(),
+                self.store.is_some()
+            );
             return;
         };
         match self.session_file_path() {
             Some(path) if path.is_file() => {}
-            _ => return,
+            other => {
+                tracing::warn!(
+                    "openbot watch not started: session file missing ({})",
+                    other
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "no credential_ref configured".into())
+                );
+                return;
+            }
         }
         if tokio::runtime::Handle::try_current().is_err() {
             tracing::warn!("openbot watch not started: no Tokio runtime in scope");
@@ -2307,6 +2384,10 @@ impl OpenBotModule {
                 };
                 read_session_token(dir, reference)
             });
+        tracing::info!(
+            "openbot watch starting for {} pinned host(s)",
+            policy.hosts.len()
+        );
         let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         self.watch.start(WatchDeps {
             policy,
@@ -4028,10 +4109,10 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("Invalid peer context"), "{err}");
-        // Valid context but no stream: readiness wait fails closed
-        // once the state is dropped / call times out — here the
-        // sender is alive but never ready, so the call timeout
-        // surfaces instead of a silent success.
+        // Valid context but no stream: the readiness wait fails
+        // closed once the call budget elapses — here the sender is
+        // alive but never ready, so the distinct not-ready error
+        // surfaces instead of a silent success or a bare timeout.
         let mut config = fast_watch_config();
         config.call_timeout = Duration::from_millis(60);
         let err = watch_framed_call(
@@ -4041,7 +4122,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(err.to_string().contains("not ready"), "{err}");
     }
 
     #[tokio::test]
@@ -4167,6 +4248,58 @@ mod tests {
         module.stop_watch().await;
         assert!(!module.watch.is_running());
         driver.abort();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Regression for the production cutover failure (issue #14):
+    /// the watch peer process connects but never delivers a first
+    /// snapshot — in production because the peer's WebRTC connection
+    /// could not be established from the container's bridge network,
+    /// so readiness was never set. A host-dependent call must then
+    /// fail with the distinct not-ready error inside the call budget
+    /// (not a generic timeout after the full budget), must not fall
+    /// back to the one-shot transport, and the host status must show
+    /// the watch is not connected.
+    #[tokio::test]
+    async fn watch_silent_peer_call_fails_not_ready() {
+        let dir = std::env::temp_dir().join(format!("openbot-watch5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (module, counting) = watch_test_module(&dir, one_host_policy());
+        let (connector, peers, _watch_lines) = duplex_connector();
+        let mut config = fast_watch_config();
+        config.call_timeout = Duration::from_millis(300);
+        module.start_watch_with(
+            connector,
+            std::sync::Arc::new(|| Ok("fixture-session".to_string())),
+            config,
+        );
+        assert!(module.watch.is_running());
+        // The peer connects (a stream exists) but stays silent: no
+        // snapshot ever arrives, readiness is never set.
+        wait_until(|| !peers.lock().unwrap().is_empty(), "watch connection").await;
+        let started = std::time::Instant::now();
+        let err = module
+            .run_core("agents", Some("one"), json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("not ready"),
+            "expected the distinct not-ready error, got: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "call must fail inside its budget, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            counting.calls.lock().unwrap().is_empty(),
+            "no one-shot fallback while watch jobs run"
+        );
+        let hosts = module.read_channel_events(0, 1).unwrap();
+        let status = &hosts["hosts"][0];
+        assert_ne!(status["state"], json!("connected"), "{status}");
+
+        module.stop_watch().await;
         std::fs::remove_dir_all(&dir).ok();
     }
 
