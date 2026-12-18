@@ -935,6 +935,22 @@ pub struct OpenBotStore {
 
 impl OpenBotStore {
     pub fn open(path: &std::path::Path) -> Result<OpenBotStore, OpenBotError> {
+        // Create the state dir like Db::open does for the main database:
+        // a fresh deploy must not need an operator mkdir on the host
+        // before the module can configure itself.
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                OpenBotError::NotConfigured(format!(
+                    "openbot state dir {} unavailable: {e}",
+                    parent.display()
+                ))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
         let conn = rusqlite::Connection::open(path).map_err(|e| {
             OpenBotError::NotConfigured(format!("openbot state store unavailable: {e}"))
         })?;
@@ -5276,6 +5292,23 @@ for await(const line of lines) {
         ] {
             assert!(scrub_receipt(&query, &bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn store_open_creates_missing_state_dir() {
+        // Regression: the 2026-12-17 cutover deploy configured the
+        // openbot module dark because /data/openbot did not exist on
+        // the host bind and open() never created it.
+        let dir = std::env::temp_dir()
+            .join(format!("openbot-store-mkdir-{}", std::process::id()))
+            .join("openbot");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        let store = OpenBotStore::open(&dir.join("receipts.sqlite")).unwrap();
+        assert!(matches!(
+            store.reserve("k1", "d1").unwrap(),
+            ReserveOutcome::Fresh
+        ));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]
