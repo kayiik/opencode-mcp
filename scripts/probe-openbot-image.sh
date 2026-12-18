@@ -9,8 +9,9 @@ set -euo pipefail
 tag="${1:?usage: probe-openbot-image.sh <image-tag>}"
 work="$(mktemp -d)"
 name="opencode-mcp-openbot-probe-$$"
+name2="opencode-mcp-openbot-probe2-$$"
 cleanup() {
-  docker rm -f "$name" >/dev/null 2>&1 || true
+  docker rm -f "$name" "$name2" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -30,17 +31,29 @@ chmod 600 "$work/secrets/policy.json"
 # host-dependent call through the module's own watch dispatch, not
 # just the catalog (the production cutover failure was a peer leg
 # that never became ready while every catalog check passed). The
-# mock peer answers the watch handshake with an empty snapshot and
-# framed `agents` calls with one fixture agent.
+# mock peer answers the watch handshake with a production-shaped
+# snapshot — one room built exactly the way the real peer's
+# observer builds it (channels.mjs): the signature is the peer's
+# own digest recipe (sha256 hex of the JSON array [revision,
+# archived, activeTasks, openTasks, lastMessage]) and a channel
+# with no last message carries status/lastAt as null — and framed
+# `agents` calls with one fixture agent.
 printf 'probe-session' >"$work/secrets/session"
 chmod 600 "$work/secrets/session"
 cat >"$work/mock-peer.mjs" <<'MOCK'
 import { createInterface } from 'node:readline';
+import { createHash } from 'node:crypto';
+const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const room = {
+  id: 'room1', name: 'Probe Room', revision: 4, archived: false, activeTasks: 0,
+  status: null, lastAt: null,
+  signature: digest([4, false, 0, 0, null]),
+};
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })[Symbol.asyncIterator]();
 const first = (await lines.next()).value;
 const query = JSON.parse(first);
 if (query.op === 'watch') {
-  process.stdout.write(JSON.stringify({ trigger: 'sync', rooms: [] }) + '\n');
+  process.stdout.write(JSON.stringify({ trigger: 'sync', rooms: [room] }) + '\n');
   for await (const line of lines) {
     const { callId, command } = JSON.parse(line);
     const result = command.op === 'agents'
@@ -141,3 +154,78 @@ assert "Probe Agent" in text, resp
 assert "not ready" not in text and "timed out" not in text, resp
 print("openbot probe OK: host-dependent list_agents round-trip via watch dispatch")
 PY
+
+# The healthy watch must never produce a snapshot-validation
+# error: the production-shaped packet above is what real hosts
+# send, and the phase-2 failure below is the other shape
+# production produced.
+if docker logs "$name" 2>&1 | grep -q "Invalid snapshot"; then
+  echo "openbot probe FAILED: phase-1 logs contain 'Invalid snapshot'" >&2
+  docker logs "$name" 2>&1 | grep "Invalid snapshot" >&2
+  exit 1
+fi
+
+# Phase 2: the peer's terminal line. When the real peer's invoke
+# fails, main() writes {"error":"remote_failed"} with NO trailing
+# newline and exits (verified against the vendored bundle). The
+# watch must log that as a peer exit — on 2026-12-18 production
+# logged it as "snapshot rejected: ... Invalid snapshot" because
+# the terminal line was fed to the snapshot validator, which
+# masked the peer's death (and, with it, the deployment fault
+# killing the peers) as a validation failure.
+cat >"$work/mock-peer-terminal.mjs" <<'MOCK'
+import { createInterface } from 'node:readline';
+import { createHash } from 'node:crypto';
+const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const room = {
+  id: 'room1', name: 'Probe Room', revision: 4, archived: false, activeTasks: 0,
+  status: null, lastAt: null,
+  signature: digest([4, false, 0, 0, null]),
+};
+const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })[Symbol.asyncIterator]();
+const first = (await lines.next()).value;
+const query = JSON.parse(first);
+if (query.op === 'watch') {
+  process.stdout.write(JSON.stringify({ trigger: 'sync', rooms: [room] }) + '\n');
+  // main()'s terminal line: no trailing newline, flush, exit.
+  process.stdout.write('{"error":"remote_failed"}', () => process.exit(0));
+} else {
+  process.stdout.write(JSON.stringify({ result: {} }));
+}
+MOCK
+
+docker run -d --name "$name2" --read-only \
+  --user "$(id -u):$(id -g)" \
+  --tmpfs /tmp:size=16m --cap-drop ALL --security-opt no-new-privileges \
+  -p 127.0.0.1:18767:18765 \
+  -v "$work/secrets:/secrets:ro" \
+  -v "$work/mock-peer-terminal.mjs:/mock-peer.mjs:ro" \
+  -e OPENCODE_MCP_BASE_URL=http://127.0.0.1:18767 \
+  -e OPENCODE_MCP_ALLOWED_HOSTS=127.0.0.1 \
+  -e OPENCODE_MCP_DATA_DIR=/tmp/data \
+  -e OPENCODE_MCP_SECRETS_DIR=/secrets \
+  -e OPENCODE_MCP_OPENBOT_POLICY_PATH=/secrets/policy.json \
+  -e OPENCODE_MCP_OPENBOT_SESSION_CREDENTIAL_REF=session \
+  -e OPENCODE_MCP_OPENBOT_STATE_DIR=/tmp/data/openbot \
+  -e OPENCODE_MCP_OPENBOT_PEER_BINARY=/mock-peer.mjs \
+  "$tag" >/dev/null
+
+found=""
+for _ in $(seq 1 30); do
+  if docker logs "$name2" 2>&1 | grep -q "peer exited with error: remote_failed"; then
+    found=1
+    break
+  fi
+  sleep 1
+done
+if [ -z "$found" ]; then
+  echo "openbot probe FAILED: terminal peer line not logged as a peer exit" >&2
+  docker logs "$name2" 2>&1 | tail -20 >&2
+  exit 1
+fi
+if docker logs "$name2" 2>&1 | grep -q "Invalid snapshot"; then
+  echo "openbot probe FAILED: terminal peer line misreported as 'Invalid snapshot'" >&2
+  docker logs "$name2" 2>&1 | grep "Invalid snapshot" >&2
+  exit 1
+fi
+echo "openbot probe OK: terminal peer line logged as peer exit, never as a snapshot rejection"

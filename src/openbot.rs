@@ -2025,6 +2025,54 @@ async fn watch_host_loop(deps: WatchDeps, state: std::sync::Arc<WatchHostState>,
     }
 }
 
+/// How the watch stream loop treats one parsed peer line. The
+/// peer's stdout carries exactly three shapes (native.mjs): framed
+/// replies (`{replyTo, ...}`), observer snapshots
+/// (`{trigger, rooms}`), and — once, as the process exits —
+/// main()'s terminal line: `{error: ...}` on failure (a refusal
+/// name or "remote_failed") or `{stopped: true}` on a clean stop,
+/// written WITHOUT a trailing newline. The terminal line is the
+/// peer reporting its own death; it is not a snapshot and must
+/// never reach `record_snapshot`. (The facade's `_stream` passes
+/// it to `record()` like any other line, whose 'Invalid snapshot'
+/// raise is then swallowed by `_loop`'s retry — the same net
+/// effect as ending the stream here, minus the misleading name.
+/// Production 2026-12-18: every watch death surfaced as
+/// "snapshot rejected: ... Invalid snapshot" because the terminal
+/// line has neither `rooms` nor a valid `trigger`.)
+#[derive(Debug, PartialEq)]
+enum WatchLine {
+    /// Framed call reply: resolve the pending call named by the id.
+    Reply(String),
+    /// An observer snapshot (carries `rooms`): fold it into the
+    /// feed. Malformed snapshots (bad `trigger`, bad room) still
+    /// route here so `record_snapshot`'s validation names them.
+    Snapshot,
+    /// main()'s terminal failure line: the peer is exiting with
+    /// this error (a refusal name or "remote_failed").
+    TerminalError(String),
+    /// main()'s terminal clean-stop line (`{stopped: true}`).
+    TerminalStopped,
+    /// Anything else: not a shape the peer emits.
+    Unexpected,
+}
+
+fn classify_watch_line(packet: &Value) -> WatchLine {
+    if let Some(reply_to) = packet.get("replyTo").and_then(|v| v.as_str()) {
+        return WatchLine::Reply(reply_to.to_string());
+    }
+    if packet.get("rooms").is_some() {
+        return WatchLine::Snapshot;
+    }
+    if let Some(error) = packet.get("error").and_then(|v| v.as_str()) {
+        return WatchLine::TerminalError(error.to_string());
+    }
+    if packet.get("stopped").and_then(|v| v.as_bool()) == Some(true) {
+        return WatchLine::TerminalStopped;
+    }
+    WatchLine::Unexpected
+}
+
 /// One connection attempt (channel_events `_stream`): open the
 /// watch, fold snapshot lines into the feed, resolve framed
 /// replies, run the roster probe on the facade's cadence. Returns
@@ -2099,14 +2147,52 @@ async fn watch_run_stream(
                 break 'read;
             }
         };
-        if let Some(reply_to) = packet.get("replyTo").and_then(|v| v.as_str()) {
-            let mut slot = state.pending.lock().await;
-            let matches = slot.as_ref().is_some_and(|(key, _)| key == reply_to);
-            if matches {
-                let (_, tx) = slot.take().expect("pending checked");
-                let _ = tx.send(Ok(packet));
+        match classify_watch_line(&packet) {
+            WatchLine::Reply(reply_to) => {
+                let mut slot = state.pending.lock().await;
+                let matches = slot.as_ref().is_some_and(|(key, _)| *key == reply_to);
+                if matches {
+                    let (_, tx) = slot.take().expect("pending checked");
+                    let _ = tx.send(Ok(packet));
+                }
+                continue;
             }
-            continue;
+            WatchLine::Snapshot => {}
+            WatchLine::TerminalError(error) => {
+                // The peer reporting its own death (a refusal name
+                // or "remote_failed"), not a snapshot: the stream
+                // ends here and the supervisor retries, exactly as
+                // the facade's _loop swallows the same line into its
+                // retry loop.
+                tracing::warn!(
+                    "openbot watch stream for host {host} ended: peer exited with error: \
+                     {error} (connected={connected})"
+                );
+                break 'read;
+            }
+            WatchLine::TerminalStopped => {
+                tracing::info!(
+                    "openbot watch stream for host {host} ended: peer stopped \
+                     (connected={connected})"
+                );
+                break 'read;
+            }
+            WatchLine::Unexpected => {
+                // Shape only: the line's top-level keys are all the
+                // diagnosis needs and all that is safe to print for
+                // an arbitrary line.
+                let mut keys: Vec<&str> = packet
+                    .as_object()
+                    .map(|o| o.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
+                keys.sort_unstable();
+                tracing::warn!(
+                    "openbot watch stream for host {host} ended: unexpected peer line \
+                     (keys: {}) (connected={connected})",
+                    keys.join(", ")
+                );
+                break 'read;
+            }
         }
         let now = crate::util::now_secs();
         let changes =
@@ -4061,6 +4147,15 @@ mod tests {
             self.writer.flush().await.unwrap();
         }
 
+        /// Write bytes exactly as given (no newline added): the
+        /// real peer's terminal line is unterminated, and the
+        /// stream task must still consume it (at EOF).
+        async fn send_raw(&mut self, bytes: &[u8]) {
+            use tokio::io::AsyncWriteExt;
+            self.writer.write_all(bytes).await.unwrap();
+            self.writer.flush().await.unwrap();
+        }
+
         async fn next_call(&mut self) -> Value {
             use tokio::io::AsyncBufReadExt;
             let mut line = String::new();
@@ -4084,6 +4179,89 @@ mod tests {
             "signature": signature, "activeTasks": 2, "archived": false,
             "status": "completed", "lastAt": "2026-12-17T00:00:00Z",
         })
+    }
+
+    /// A room row built exactly the way the real peer's observer
+    /// builds it (channels.mjs `observer`): the signature is the
+    /// peer's own recipe — sha256 hex of the JSON array
+    /// [revision, archived, activeTasks, openTasks, lastMessage] —
+    /// and a channel with no last message carries status/lastAt as
+    /// null. The hand-written fixtures never used the null shape;
+    /// real hosts send it for every quiet channel.
+    fn peer_room(
+        id: &str,
+        revision: i64,
+        archived: bool,
+        active_tasks: i64,
+        open_tasks: i64,
+        last_message: Value,
+    ) -> Value {
+        let signature = crate::util::sha256_hex(
+            &serde_json::to_string(&json!([
+                revision,
+                archived,
+                active_tasks,
+                open_tasks,
+                last_message
+            ]))
+            .unwrap(),
+        );
+        json!({
+            "id": id,
+            "name": format!("Room {id}"),
+            "revision": revision,
+            "archived": archived,
+            "activeTasks": active_tasks,
+            "status": last_message.get("status").cloned().unwrap_or(Value::Null),
+            "lastAt": last_message.get("at").cloned().unwrap_or(Value::Null),
+            "signature": signature,
+        })
+    }
+
+    #[test]
+    fn watch_line_classification_matches_peer_shapes() {
+        // The shapes the peer emits (native.mjs), plus the
+        // malformed-snapshot routing: a packet carrying `rooms`
+        // always reaches record_snapshot's validation, even when
+        // its trigger is wrong — that is the only route by which a
+        // genuine "Invalid snapshot" can arise.
+        assert_eq!(
+            classify_watch_line(&json!({"trigger": "sync", "rooms": []})),
+            WatchLine::Snapshot
+        );
+        assert_eq!(
+            classify_watch_line(&json!({"trigger": "bogus", "rooms": []})),
+            WatchLine::Snapshot
+        );
+        assert_eq!(
+            classify_watch_line(&json!({"replyTo": "abc", "result": {}})),
+            WatchLine::Reply("abc".to_string())
+        );
+        // A framed reply carrying an error is still a reply.
+        assert_eq!(
+            classify_watch_line(&json!({"replyTo": "abc", "error": "request_failed"})),
+            WatchLine::Reply("abc".to_string())
+        );
+        // main()'s terminal lines (unterminated; the process exits
+        // right after): the failure shape production hit on
+        // 2026-12-18, and the clean-stop shape.
+        assert_eq!(
+            classify_watch_line(&json!({"error": "remote_failed"})),
+            WatchLine::TerminalError("remote_failed".to_string())
+        );
+        assert_eq!(
+            classify_watch_line(&json!({"error": "host_mismatch"})),
+            WatchLine::TerminalError("host_mismatch".to_string())
+        );
+        assert_eq!(
+            classify_watch_line(&json!({"stopped": true})),
+            WatchLine::TerminalStopped
+        );
+        assert_eq!(
+            classify_watch_line(&json!({"type": "state", "state": "offline"})),
+            WatchLine::Unexpected
+        );
+        assert_eq!(classify_watch_line(&json!("stray")), WatchLine::Unexpected);
     }
 
     #[tokio::test]
@@ -4300,6 +4478,84 @@ mod tests {
         assert_ne!(status["state"], json!("connected"), "{status}");
 
         module.stop_watch().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Regression for round 2 of the production watch failure
+    /// (issue #14, 2026-12-18): after a healthy snapshot, the real
+    /// peer's main() writes its terminal line —
+    /// `{"error":"remote_failed"}`, NO trailing newline — and
+    /// exits. The stream must end as a peer exit (supervisor
+    /// retries, readiness cleared); the line must never be fed to
+    /// record_snapshot, where it surfaced in production logs as
+    /// "snapshot rejected: ... Invalid snapshot" and masqueraded
+    /// as a snapshot-validation failure.
+    #[tokio::test]
+    async fn watch_terminal_line_ends_stream_not_as_snapshot() {
+        let dir = std::env::temp_dir().join(format!("openbot-watch6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (module, counting) = watch_test_module(&dir, one_host_policy());
+        let (connector, peers, _lines) = duplex_connector();
+        module.start_watch_with(
+            connector,
+            std::sync::Arc::new(|| Ok("fixture-session".to_string())),
+            fast_watch_config(),
+        );
+        let driver_peers = peers.clone();
+        let driver = tokio::spawn(async move {
+            wait_until(
+                || !driver_peers.lock().unwrap().is_empty(),
+                "watch connection",
+            )
+            .await;
+            let stream = driver_peers.lock().unwrap().remove(0);
+            let mut io = peer_io(stream);
+            io.send(&snapshot(
+                vec![peer_room("room", 4, false, 2, 3, Value::Null)],
+                "sync",
+            ))
+            .await;
+            // Lines are folded in stream order, so the snapshot is
+            // recorded before the terminal line is read. Then the
+            // peer dies the way main() dies: the terminal line with
+            // no trailing newline, then EOF (io drops with the
+            // task).
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            io.send_raw(b"{\"error\":\"remote_failed\"}").await;
+        });
+        // The snapshot landed: connected, and the baseline stayed
+        // silent (no changes recorded).
+        wait_until(
+            || {
+                module
+                    .read_channel_events(0, 10)
+                    .map(|e| e["hosts"][0]["state"] == json!("connected"))
+                    .unwrap_or(false)
+            },
+            "connected status",
+        )
+        .await;
+        // The terminal line ends the stream: the supervisor moves
+        // the host to retrying and readiness clears, so a call
+        // fails with the distinct not-ready error — not a snapshot
+        // validation error, not a hang.
+        wait_until(
+            || {
+                module
+                    .read_channel_events(0, 10)
+                    .map(|e| e["hosts"][0]["state"] == json!("retrying"))
+                    .unwrap_or(false)
+            },
+            "retrying status",
+        )
+        .await;
+        let err = module.list_agents("one").await.unwrap_err();
+        assert!(err.to_string().contains("not ready"), "{err}");
+        let events = module.read_channel_events(0, 10).unwrap();
+        assert_eq!(events["events"], json!([]));
+        assert!(counting.calls.lock().unwrap().is_empty());
+        module.stop_watch().await;
+        driver.abort();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5762,6 +6018,53 @@ for await(const line of lines) {
             .ingest_snapshot("ghost", &json!({"rooms": [], "trigger": "sync"}))
             .unwrap_err();
         assert!(err.to_string().contains("Host is not pinned"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn channel_feed_accepts_production_shaped_snapshot() {
+        // The packets below are built exactly the way the real
+        // peer's observer builds them (channels.mjs): signatures
+        // from the peer's own digest recipe (see `peer_room`),
+        // null status/lastAt for channels with no last message, an
+        // archived channel, and a streaming channel that settles in
+        // a later packet. The pre-existing fixtures used invented
+        // signatures and string-only status/lastAt — this test pins
+        // the validator to the shape production actually sends.
+        let dir = std::env::temp_dir().join(format!("openbot-feed2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (module, _scripted) = receipt_test_module(&dir, |_| Ok(json!({})));
+        let msg = json!({"status": "completed", "at": "2026-12-18T06:53:00Z"});
+        let baseline = json!({"trigger": "sync", "rooms": [
+            peer_room("general", 4, false, 2, 3, msg.clone()),
+            peer_room("quiet", 1, false, 0, 0, Value::Null),
+            peer_room("old", 7, true, 0, 0, Value::Null),
+            peer_room("live", 2, false, 1, 1,
+                      json!({"status": "streaming", "at": "2026-12-18T06:53:01Z"})),
+        ]});
+        let changes = module.ingest_snapshot("one", &baseline).unwrap();
+        assert!(changes.is_empty());
+        let read = module.read_channel_events(0, 40).unwrap();
+        assert_eq!(read["hosts"][0]["state"], json!("connected"));
+        assert_eq!(read["hosts"][0]["channels"], json!(4));
+        assert_eq!(read["hosts"][0]["activeChannels"], json!(3));
+        // A later event packet: general's revision moves (changed)
+        // and live settles out of streaming under a new signature
+        // (added — its streaming signature never settled).
+        let update = json!({"trigger": "event", "rooms": [
+            peer_room("general", 5, false, 2, 3, msg.clone()),
+            peer_room("quiet", 1, false, 0, 0, Value::Null),
+            peer_room("old", 7, true, 0, 0, Value::Null),
+            peer_room("live", 3, false, 0, 1,
+                      json!({"status": "completed", "at": "2026-12-18T06:53:02Z"})),
+        ]});
+        let changes = module.ingest_snapshot("one", &update).unwrap();
+        let kinds: Vec<&str> = changes
+            .iter()
+            .map(|c| c["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, vec!["changed", "added"]);
         std::fs::remove_dir_all(&dir).ok();
     }
 
