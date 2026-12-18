@@ -26,6 +26,33 @@ printf '{"hosts":{"probehost":{"fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   >"$work/secrets/policy.json"
 chmod 600 "$work/secrets/policy.json"
 
+# Fixture session + mock peer: the probe must exercise one
+# host-dependent call through the module's own watch dispatch, not
+# just the catalog (the production cutover failure was a peer leg
+# that never became ready while every catalog check passed). The
+# mock peer answers the watch handshake with an empty snapshot and
+# framed `agents` calls with one fixture agent.
+printf 'probe-session' >"$work/secrets/session"
+chmod 600 "$work/secrets/session"
+cat >"$work/mock-peer.mjs" <<'MOCK'
+import { createInterface } from 'node:readline';
+const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })[Symbol.asyncIterator]();
+const first = (await lines.next()).value;
+const query = JSON.parse(first);
+if (query.op === 'watch') {
+  process.stdout.write(JSON.stringify({ trigger: 'sync', rooms: [] }) + '\n');
+  for await (const line of lines) {
+    const { callId, command } = JSON.parse(line);
+    const result = command.op === 'agents'
+      ? { agents: [{ id: 'a1', name: 'Probe Agent' }] }
+      : {};
+    process.stdout.write(JSON.stringify({ replyTo: callId, result }) + '\n');
+  }
+} else {
+  process.stdout.write(JSON.stringify({ result: {} }));
+}
+MOCK
+
 # Run as the invoking user: the policy loader refuses files not owned
 # by the server process (the facade's private-file discipline), and the
 # probe secrets are owned by whoever created them.
@@ -34,11 +61,15 @@ docker run -d --name "$name" --read-only \
   --tmpfs /tmp:size=16m --cap-drop ALL --security-opt no-new-privileges \
   -p 127.0.0.1:18766:18765 \
   -v "$work/secrets:/secrets:ro" \
+  -v "$work/mock-peer.mjs:/mock-peer.mjs:ro" \
   -e OPENCODE_MCP_BASE_URL=http://127.0.0.1:18766 \
   -e OPENCODE_MCP_ALLOWED_HOSTS=127.0.0.1 \
   -e OPENCODE_MCP_DATA_DIR=/tmp/data \
   -e OPENCODE_MCP_SECRETS_DIR=/secrets \
   -e OPENCODE_MCP_OPENBOT_POLICY_PATH=/secrets/policy.json \
+  -e OPENCODE_MCP_OPENBOT_SESSION_CREDENTIAL_REF=session \
+  -e OPENCODE_MCP_OPENBOT_STATE_DIR=/tmp/data/openbot \
+  -e OPENCODE_MCP_OPENBOT_PEER_BINARY=/mock-peer.mjs \
   "$tag" >/dev/null
 
 for _ in $(seq 1 30); do
@@ -88,4 +119,25 @@ assert "openbot.channel_changed" in ev, events
 hosts_enum = ev["openbot.channel_changed"]["inputSchema"]["properties"]["hostId"]["enum"]
 assert hosts_enum == ["probehost"], events
 print("openbot probe OK: catalog, policy-gated visibility, channel_changed event")
+PY
+
+# Host-dependent call through the watch dispatch: the mock peer's
+# snapshot makes the watch ready, then list_agents must round-trip a
+# framed call and return the fixture agent. A peer leg that never
+# becomes ready fails here (after the server's call budget) instead
+# of shipping.
+curl -fsS --max-time 90 -X POST http://127.0.0.1:18766/mcp \
+  -H 'content-type: application/json' \
+  -H 'accept: application/json, text/event-stream' \
+  -H "authorization: Bearer $key" \
+  -d '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"openbot.list_agents","arguments":{"host_id":"probehost"}}}' \
+  >"$work/agents.json"
+python3 - "$work" <<'PY'
+import json, sys
+work = sys.argv[1]
+resp = json.load(open(f"{work}/agents.json"))
+text = json.dumps(resp)
+assert "Probe Agent" in text, resp
+assert "not ready" not in text and "timed out" not in text, resp
+print("openbot probe OK: host-dependent list_agents round-trip via watch dispatch")
 PY
