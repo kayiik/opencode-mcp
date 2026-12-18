@@ -345,6 +345,7 @@ requires the explicit `"approvals_answer": true` opt-in on that entry
 | `OPENCODE_MCP_KNOCK_RETRY_BASE_MS` | 1000 | delivery retry backoff base |
 | `OPENCODE_MCP_OPENBOT_PEER_BINARY` | — | path to `openbot-peer.mjs` |
 | `OPENCODE_MCP_OPENBOT_SESSION_CREDENTIAL_REF` | — | session token file in secrets dir |
+| `OPENCODE_MCP_OPENBOT_POLICY_PATH` | — | pinned-host policy JSON (private file, 0600); phase-1 port, issue #14 |
 | `OPENCODE_MCP_UPSTREAM_SCOPES` | `openid opencode.use opencode.admin offline_access` | scopes requested upstream; add `knock.send knock.admin muse.chat approvals.answer` only after the Authentik scope mappings exist (see Scopes) |
 
 ## What this prototype does not prove

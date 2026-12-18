@@ -59,7 +59,94 @@ async fn main() -> anyhow::Result<()> {
             !challenge.is_empty()
         );
     }
+    #[cfg(feature = "openbot")]
+    if args.iter().any(|a| a == "openbot-login") {
+        // Operator-only account sign-in (bridge.login port): needs a
+        // real terminal, exactly as in the facade. The email code is
+        // read from the terminal and never logged or stored; only
+        // the issued session token is written, to the private
+        // session file behind its credential_ref.
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() {
+            anyhow::bail!("Login needs a terminal");
+        }
+        struct TerminalPrompt;
+        impl opencode_mcp::openbot::LoginPrompt for TerminalPrompt {
+            fn email(&mut self) -> Result<String, opencode_mcp::openbot::OpenBotError> {
+                use std::io::BufRead;
+                eprint!("OpenBot account email: ");
+                let stdin = std::io::stdin();
+                let mut line = String::new();
+                stdin
+                    .lock()
+                    .read_line(&mut line)
+                    .map_err(|e| opencode_mcp::openbot::OpenBotError::Unavailable(e.to_string()))?;
+                Ok(line)
+            }
+            fn code(&mut self) -> Result<String, opencode_mcp::openbot::OpenBotError> {
+                use std::io::BufRead;
+                // Difference from the facade, noted in issue #14:
+                // getpass hides the code there; this CLI reads a
+                // plain terminal line (still never logged/stored).
+                eprint!("Email code: ");
+                let stdin = std::io::stdin();
+                let mut line = String::new();
+                stdin
+                    .lock()
+                    .read_line(&mut line)
+                    .map_err(|e| opencode_mcp::openbot::OpenBotError::Unavailable(e.to_string()))?;
+                Ok(line)
+            }
+        }
+        let reference = config
+            .openbot_session_credential_ref
+            .clone()
+            .ok_or_else(|| {
+                anyhow::anyhow!("OPENCODE_MCP_OPENBOT_SESSION_CREDENTIAL_REF not set")
+            })?;
+        let secrets_dir = config
+            .secrets_dir
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("OPENCODE_MCP_SECRETS_DIR not set"))?;
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()?;
+        opencode_mcp::openbot::login(
+            &client,
+            opencode_mcp::openbot::ACCOUNT_API_BASE,
+            &secrets_dir,
+            &reference,
+            &mut TerminalPrompt,
+        )
+        .await?;
+        println!("Signed in on a dedicated device. No browser session used.");
+        return Ok(());
+    }
     let state = AppState::new(config)?;
+    #[cfg(feature = "openbot")]
+    if args.iter().any(|a| a == "openbot-check") {
+        // bridge.py check port: account/host status report as JSON,
+        // with the facade's exit-code mapping.
+        match state.openbot.check_service().await {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())
+                );
+                let code = opencode_mcp::openbot::check_exit_code(&report);
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     if args.iter().any(|a| a == "check") {
         let servers = state.db.list_servers()?;
         println!(
@@ -81,10 +168,18 @@ async fn main() -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION"),
         state.config.resource_url
     );
-    axum::serve(listener, router)
+    // OpenBot watch jobs follow the server lifecycle, like the
+    // facade's lifespan start/stop (web.py): start after the
+    // listener is bound, stop on shutdown.
+    #[cfg(feature = "openbot")]
+    state.openbot.start_watch();
+    let served = axum::serve(listener, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
-        .await?;
+        .await;
+    #[cfg(feature = "openbot")]
+    state.openbot.stop_watch().await;
+    served?;
     Ok(())
 }
