@@ -26,7 +26,11 @@ printf '{"hosts":{"probehost":{"fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   >"$work/secrets/policy.json"
 chmod 600 "$work/secrets/policy.json"
 
+# Run as the invoking user: the policy loader refuses files not owned
+# by the server process (the facade's private-file discipline), and the
+# probe secrets are owned by whoever created them.
 docker run -d --name "$name" --read-only \
+  --user "$(id -u):$(id -g)" \
   --tmpfs /tmp:size=16m --cap-drop ALL --security-opt no-new-privileges \
   -p 127.0.0.1:18766:18765 \
   -v "$work/secrets:/secrets:ro" \
