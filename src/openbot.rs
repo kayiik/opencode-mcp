@@ -35,9 +35,17 @@
 //! (snapshot diffing + durable change feed + `read_channel_events`)
 //! whose changes also publish as the `openbot.channel_changed` MCP
 //! Events type (registered in the knock module's generic catalog).
-//! Still on the checklist: the operations tools, the persistent peer
-//! watch jobs that produce snapshots live, and the account session
-//! flow (`check_service`, login).
+//!
+//! Phase 3: all 48 grant-gated operations tools.
+//!
+//! Phase 4: the persistent peer watch jobs (`WatchSupervisor`: one
+//! long-lived framed peer process per pinned host, snapshots folded
+//! into the feed as they arrive, framed-call multiplexing for
+//! dispatch, reconnect/backoff, roster probes, fail-closed status)
+//! and the account session surface (`check_service` status
+//! reporting, the operator `login` flow, session establishment via
+//! credential_ref only). Remaining before cutover: the phase-5
+//! dual-run diff against the live facade (issue #14).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -1304,6 +1312,801 @@ pub fn load_policy(path: &std::path::Path) -> Option<Policy> {
     }
 }
 
+/// Write a private file the facade's `write_private` way: a
+/// uniquely named sibling temp file (0600 on unix), value + "\n",
+/// then an atomic rename over the target; the temp file is removed
+/// on any failure. Used for the account device id and session token
+/// — values are never logged or returned beyond the file itself.
+pub fn write_private_file(path: &std::path::Path, value: &str) -> Result<(), OpenBotError> {
+    let tmp = path.with_file_name(uuid_v4_string());
+    let written = (|| -> Result<(), OpenBotError> {
+        {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp).map_err(|e| {
+                OpenBotError::Unavailable(format!("cannot create private file: {e}"))
+            })?;
+            use std::io::Write;
+            file.write_all(value.as_bytes())
+                .and_then(|()| file.write_all(b"\n"))
+                .map_err(|e| {
+                    OpenBotError::Unavailable(format!("cannot write private file: {e}"))
+                })?;
+        }
+        std::fs::rename(&tmp, path)
+            .map_err(|e| OpenBotError::Unavailable(format!("cannot replace private file: {e}")))
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Canonical random UUID (the facade's `str(uuid4())` / device ids).
+pub fn uuid_v4_string() -> String {
+    let mut bytes = [0u8; 16];
+    use rand::RngCore;
+    rand::rng().fill_bytes(&mut bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let h = crate::util::hex(&bytes);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+/// A framed-call id: 32 lowercase hex chars (the facade's
+/// `uuid4().hex`, which the peer's serve loop validates).
+fn new_call_id() -> String {
+    let mut bytes = [0u8; 16];
+    use rand::RngCore;
+    rand::rng().fill_bytes(&mut bytes);
+    crate::util::hex(&bytes)
+}
+
+/// Read the account session token through its credential_ref, with
+/// bridge.private_text discipline. Missing file → the facade's
+/// sign-in refusal; empty file → the facade's "No OpenBot session".
+pub fn read_session_token(
+    secrets_dir: &std::path::Path,
+    credential_ref: &str,
+) -> Result<String, OpenBotError> {
+    crate::opencode::validate_credential_ref(credential_ref)
+        .map_err(|e| OpenBotError::NotConfigured(e.to_string()))?;
+    let token = read_private_file(&secrets_dir.join(credential_ref)).map_err(|_| {
+        OpenBotError::NotConfigured(
+            "Dedicated OpenBot sign-in required on the service host.".into(),
+        )
+    })?;
+    if token.is_empty() {
+        return Err(OpenBotError::NotConfigured("No OpenBot session".into()));
+    }
+    Ok(token)
+}
+
+/// Sink for durable channel changes produced by the watch jobs (and
+/// the ingest API): the MCP Events publisher for
+/// `openbot.channel_changed` when the knock module is present.
+/// Publishing is best-effort — a delivery failure never kills the
+/// feed (the durable store remains the source of truth, exactly as
+/// `read_channel_events` is the facade's durable read).
+pub trait ChannelChangeSink: Send + Sync {
+    fn publish<'a>(
+        &'a self,
+        host_id: &'a str,
+        change: &'a Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+}
+
+/// Fold one peer snapshot into the durable feed and refresh the
+/// host's in-memory status (ChannelEvents.record + the status half
+/// of the phase-2 ingest API). Shared by `ingest_snapshot` and the
+/// watch stream so both paths produce identical feed state.
+fn apply_snapshot(
+    store: &OpenBotStore,
+    status: &std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    host: &str,
+    fingerprint: &str,
+    packet: &Value,
+    now: i64,
+) -> Result<Vec<Value>, OpenBotError> {
+    let changes = store.record_snapshot(host, fingerprint, packet, now)?;
+    let rooms = packet.get("rooms").and_then(|v| v.as_array());
+    let total = rooms.map(|r| r.len()).unwrap_or(0);
+    let active = rooms
+        .map(|rs| {
+            rs.iter()
+                .filter(|r| !r.get("archived").and_then(|v| v.as_bool()).unwrap_or(false))
+                .count()
+        })
+        .unwrap_or(0);
+    status.lock().unwrap().insert(
+        host.to_string(),
+        json!({
+            "state": "connected",
+            "lastSync": now,
+            "channels": total,
+            "activeChannels": active,
+        }),
+    );
+    Ok(changes)
+}
+
+impl OpenBotStore {
+    /// Roster probe success row (channel_events `_probe`):
+    /// (host, fingerprint, seen, agents).
+    pub fn set_roster_probe(
+        &self,
+        host: &str,
+        fingerprint: &str,
+        seen: i64,
+        agents: i64,
+    ) -> Result<(), OpenBotError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO roster_probes VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![host, fingerprint, seen, agents],
+        )
+        .map_err(|e| OpenBotError::Unavailable(format!("channel feed store failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Roster probe failure / stream teardown: the row is deleted
+    /// (channel_events `_probe` exception path and `_stream` finally).
+    pub fn clear_roster_probe(&self, host: &str) -> Result<(), OpenBotError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM roster_probes WHERE host=?1",
+            rusqlite::params![host],
+        )
+        .map_err(|e| OpenBotError::Unavailable(format!("channel feed store failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Test/inspection read of the roster probe row:
+    /// (fingerprint, seen, agents).
+    pub fn roster_probe(&self, host: &str) -> Option<(String, i64, i64)> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT fingerprint, seen, agents FROM roster_probes WHERE host=?1",
+            rusqlite::params![host],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok()
+    }
+}
+
+// ---- Persistent peer watch jobs (phase 4, issue #14) ----
+//
+// Port of channel_events.py's ChannelEvents stream machinery: one
+// long-lived framed peer process per pinned host. The peer's first
+// stdin line is the watch request ({op:"watch", hostId, token,
+// fingerprint}); it then emits snapshot lines ({trigger, rooms})
+// and framed call replies ({replyTo, result|error}); the parent
+// writes framed calls ({callId, command}) on the same stdin
+// (native.mjs `serve`). Calls carry no token — the watch process
+// already holds the session — and are validated against the pin,
+// exactly like ChannelEvents.call. Reconnect/backoff, the roster
+// probe and the status map mirror the facade; see WatchConfig for
+// the facade's numbers.
+
+/// Watch timings. Defaults are the facade's: 110s line-read
+/// timeout, 45s framed-call timeout, roster probe every ≥30s,
+/// reconnect backoff 5s doubling to a 120s cap.
+#[derive(Debug, Clone)]
+pub struct WatchConfig {
+    pub read_timeout: Duration,
+    pub call_timeout: Duration,
+    pub probe_interval: Duration,
+    pub backoff_initial: Duration,
+    pub backoff_max: Duration,
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        WatchConfig {
+            read_timeout: Duration::from_secs(110),
+            call_timeout: Duration::from_secs(45),
+            probe_interval: Duration::from_secs(30),
+            backoff_initial: Duration::from_secs(5),
+            backoff_max: Duration::from_secs(120),
+        }
+    }
+}
+
+/// Max framed line size: the facade's StreamReader limit (8 MiB).
+const WATCH_MAX_LINE: usize = 8 * 2usize.pow(20);
+
+/// One live watch connection: framed reader + writer halves and,
+/// for a real peer process, the child to reap on teardown.
+pub struct WatchSession {
+    pub reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+    pub writer: Option<Box<dyn tokio::io::AsyncWrite + Unpin + Send>>,
+    child: Option<tokio::process::Child>,
+}
+
+impl WatchSession {
+    /// Teardown, mirroring `_stream`'s finally: dropping the writer
+    /// closes the peer's stdin (its serve loop ends and it disposes
+    /// the session itself), then wait briefly and kill if needed.
+    /// The facade sends SIGTERM first; stdin EOF reaches the same
+    /// peer shutdown path in native.mjs, and the kill is the same
+    /// fallback.
+    async fn terminate(&mut self) {
+        self.writer = None;
+        if let Some(mut child) = self.child.take() {
+            match tokio::time::timeout(Duration::from_secs(6), child.wait()).await {
+                Ok(_) => {}
+                Err(_) => {
+                    let _ = child.kill().await;
+                }
+            }
+        }
+    }
+}
+
+/// Opens one watch connection per attempt (the supervisor retries).
+/// The production implementation spawns the Node peer; tests drive
+/// in-process duplex streams or a mock peer process through the
+/// same trait.
+pub trait WatchConnector: Send + Sync {
+    fn connect<'a>(
+        &'a self,
+        watch_line: &'a Value,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<WatchSession, OpenBotError>> + Send + 'a>,
+    >;
+}
+
+/// Production connector: `node <peer binary>`, PATH-only
+/// environment, stderr discarded — the same discipline as
+/// NativePeerTransport / bridge.native_call. The watch request is
+/// the first framed line; the session token travels only there,
+/// never in argv or logs.
+pub struct PeerWatchConnector {
+    pub binary: PathBuf,
+}
+
+impl PeerWatchConnector {
+    pub fn new(binary: PathBuf) -> Self {
+        PeerWatchConnector { binary }
+    }
+}
+
+impl WatchConnector for PeerWatchConnector {
+    fn connect<'a>(
+        &'a self,
+        watch_line: &'a Value,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<WatchSession, OpenBotError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            use tokio::io::AsyncWriteExt;
+            let mut cmd = tokio::process::Command::new("node");
+            cmd.arg(&self.binary)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .env_clear()
+                .env("PATH", std::env::var("PATH").unwrap_or_default())
+                .kill_on_drop(true);
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| OpenBotError::Unavailable(format!("cannot start peer: {e}")))?;
+            let mut stdin = child.stdin.take().expect("piped stdin");
+            let stdout = child.stdout.take().expect("piped stdout");
+            let mut line = serde_json::to_vec(watch_line).unwrap_or_default();
+            line.push(b'\n');
+            stdin
+                .write_all(&line)
+                .await
+                .map_err(|e| OpenBotError::Unavailable(format!("peer write failed: {e}")))?;
+            Ok(WatchSession {
+                reader: Box::new(stdout),
+                writer: Some(Box::new(stdin)),
+                child: Some(child),
+            })
+        })
+    }
+}
+
+/// Per-host watch state shared between the stream task (writer,
+/// resolver) and framed callers.
+/// The single pending framed call per host (ChannelEvents keeps
+/// exactly one pending slot per host): call id + reply channel.
+type PendingCall = Option<(
+    String,
+    tokio::sync::oneshot::Sender<Result<Value, OpenBotError>>,
+)>;
+
+struct WatchHostState {
+    pin: String,
+    writer: tokio::sync::Mutex<Option<Box<dyn tokio::io::AsyncWrite + Unpin + Send>>>,
+    pending: tokio::sync::Mutex<PendingCall>,
+    ready: tokio::sync::watch::Sender<bool>,
+    /// Keeps one receiver alive for the state's whole life: with
+    /// zero receivers a tokio watch `send` fails and the value is
+    /// not stored, which would silently freeze readiness at false.
+    _ready_keepalive: tokio::sync::watch::Receiver<bool>,
+    call_lock: tokio::sync::Mutex<()>,
+}
+
+impl WatchHostState {
+    fn new(pin: String) -> std::sync::Arc<Self> {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        std::sync::Arc::new(WatchHostState {
+            pin,
+            writer: tokio::sync::Mutex::new(None),
+            pending: tokio::sync::Mutex::new(None),
+            ready: tx,
+            _ready_keepalive: rx,
+            call_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    fn set_ready(&self, value: bool) {
+        let _ = self.ready.send(value);
+    }
+}
+
+/// Dependencies shared by every per-host watch loop.
+#[derive(Clone)]
+struct WatchDeps {
+    policy: Policy,
+    store: std::sync::Arc<OpenBotStore>,
+    session: std::sync::Arc<dyn Fn() -> Result<String, OpenBotError> + Send + Sync>,
+    connector: std::sync::Arc<dyn WatchConnector>,
+    status: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Value>>>,
+    sink: Option<std::sync::Arc<dyn ChannelChangeSink>>,
+    config: WatchConfig,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+}
+
+fn disconnected() -> OpenBotError {
+    OpenBotError::Unavailable("Disconnected".into())
+}
+
+fn set_watch_status(
+    status: &std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    host: &str,
+    value: Value,
+) {
+    status.lock().unwrap().insert(host.to_string(), value);
+}
+
+/// The supervisor: one reconnect loop per pinned host, started and
+/// stopped by the server (module lifecycle). Mirrors
+/// ChannelEvents.start/stop: starting twice is a no-op, stopping
+/// cancels every job and clears readiness.
+#[derive(Default)]
+pub struct WatchSupervisor {
+    inner: std::sync::Mutex<Option<WatchRunning>>,
+}
+
+struct WatchRunning {
+    hosts: std::collections::HashMap<String, std::sync::Arc<WatchHostState>>,
+    config: WatchConfig,
+    jobs: Vec<tokio::task::JoinHandle<()>>,
+    shutdown: tokio::sync::watch::Sender<bool>,
+}
+
+impl WatchSupervisor {
+    pub fn is_running(&self) -> bool {
+        self.inner.lock().unwrap().is_some()
+    }
+
+    /// Spawn one loop per pinned host. No-op when already running
+    /// (facade: `if not self.jobs`).
+    fn start(&self, deps: WatchDeps) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.is_some() {
+            return;
+        }
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut deps = deps;
+        deps.shutdown = shutdown_rx;
+        let config = deps.config.clone();
+        let mut hosts = std::collections::HashMap::new();
+        let mut jobs = Vec::new();
+        for (host, host_policy) in &deps.policy.hosts {
+            let state = WatchHostState::new(host_policy.fingerprint.clone());
+            hosts.insert(host.clone(), state.clone());
+            let host_deps = deps.clone();
+            let host_id = host.clone();
+            jobs.push(tokio::spawn(async move {
+                watch_host_loop(host_deps, state, host_id).await;
+            }));
+        }
+        *inner = Some(WatchRunning {
+            hosts,
+            config,
+            jobs,
+            shutdown: shutdown_tx,
+        });
+    }
+
+    /// Cancel every job (facade ChannelEvents.stop) and wait for
+    /// the stream cleanups to finish.
+    pub async fn stop(&self) {
+        let running = self.inner.lock().unwrap().take();
+        if let Some(running) = running {
+            // Signal first so stream cleanups run (readiness
+            // cleared, pending calls failed, peers terminated);
+            // abort is only the backstop for a stuck loop.
+            let _ = running.shutdown.send(true);
+            let mut jobs = running.jobs;
+            for job in &mut jobs {
+                if tokio::time::timeout(Duration::from_secs(2), &mut *job)
+                    .await
+                    .is_err()
+                {
+                    job.abort();
+                    let _ = job.await;
+                }
+            }
+        }
+    }
+
+    /// ChannelEvents.call + Bridge.dispatch's decode: validate the
+    /// peer context (pin match, no token key), wait for readiness,
+    /// write one framed call, and resolve the matching replyTo —
+    /// stray replies are ignored by the stream task, as in the
+    /// facade. The whole call is bounded by the facade's 45s.
+    pub async fn call(&self, host: &str, command: &Value) -> Result<Value, OpenBotError> {
+        let (state, config) = {
+            let inner = self.inner.lock().unwrap();
+            let running = inner.as_ref().ok_or_else(disconnected)?;
+            (
+                running.hosts.get(host).cloned().ok_or_else(disconnected)?,
+                running.config.clone(),
+            )
+        };
+        watch_framed_call(&state, &config, command).await
+    }
+}
+
+/// One framed call over a live watch connection
+/// (ChannelEvents.call): context validation first (pin match, no
+/// token key), per-host call lock, readiness wait, one pending
+/// slot, matching replyTo resolution by the stream task, and
+/// Bridge.dispatch's decode_answer on the reply packet. Bounded
+/// by the configured call timeout (facade: 45s).
+async fn watch_framed_call(
+    state: &WatchHostState,
+    config: &WatchConfig,
+    command: &Value,
+) -> Result<Value, OpenBotError> {
+    if command.get("fingerprint").and_then(|v| v.as_str()) != Some(state.pin.as_str())
+        || command.get("token").is_some()
+    {
+        return Err(OpenBotError::Refused("Invalid peer context".into()));
+    }
+    let call = async {
+        let _guard = state.call_lock.lock().await;
+        let mut ready_rx = state.ready.subscribe();
+        ready_rx
+            .wait_for(|ready| *ready)
+            .await
+            .map_err(|_| disconnected())?;
+        let key = new_call_id();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *state.pending.lock().await = Some((key.clone(), tx));
+        let outcome = async {
+            use tokio::io::AsyncWriteExt;
+            let mut writer_slot = state.writer.lock().await;
+            let writer = writer_slot.as_mut().ok_or_else(disconnected)?;
+            let mut line =
+                serde_json::to_vec(&json!({"callId": key, "command": command})).unwrap_or_default();
+            line.push(b'\n');
+            writer.write_all(&line).await.map_err(|_| disconnected())?;
+            writer.flush().await.map_err(|_| disconnected())?;
+            drop(writer_slot);
+            rx.await.map_err(|_| disconnected())?
+        }
+        .await;
+        // Clear our pending slot if the stream task did not
+        // resolve it (timeout / write failure paths).
+        let mut slot = state.pending.lock().await;
+        if slot.as_ref().is_some_and(|(k, _)| *k == key) {
+            *slot = None;
+        }
+        outcome
+    };
+    let packet = tokio::time::timeout(config.call_timeout, call)
+        .await
+        .map_err(|_| OpenBotError::Unavailable("peer call timed out".into()))??;
+    decode_answer(&packet)
+}
+
+/// The facade check command's exit mapping: login_required → 2,
+/// discovery_failed or any failed host → 1, otherwise 0.
+pub fn check_exit_code(report: &Value) -> i32 {
+    let account = report.get("account").and_then(|v| v.as_str());
+    if account == Some("login_required") {
+        return 2;
+    }
+    if account == Some("discovery_failed") {
+        return 1;
+    }
+    let failed = report
+        .get("failed")
+        .and_then(|v| v.as_array())
+        .is_some_and(|f| !f.is_empty());
+    if failed {
+        return 1;
+    }
+    0
+}
+
+/// The OpenBot account API base (bridge.ACCOUNT).
+pub const ACCOUNT_API_BASE: &str = "https://ob-api.xibodev.com";
+
+/// The device file kept next to the session file (the facade keeps
+/// both in its state directory; here both live behind the secrets
+/// directory, the session under its credential_ref).
+pub const DEVICE_FILE_NAME: &str = "openbot-device";
+
+/// Operator prompts for the login flow. Implemented by the CLI
+/// with real terminal reads; tests inject scripted answers. The
+/// code value is consumed immediately and never stored or logged.
+pub trait LoginPrompt: Send {
+    fn email(&mut self) -> Result<String, OpenBotError>;
+    fn code(&mut self) -> Result<String, OpenBotError>;
+}
+
+/// Port of bridge.login: operator-only email-code sign-in on a
+/// dedicated device. Starts the email challenge, verifies the code
+/// the operator types, and writes the issued session token to the
+/// session file with write_private discipline. The token is only
+/// ever written to that private file — it is not returned, logged,
+/// or placed in any error. Refusal shapes mirror the facade:
+/// a response without a usable session token (not a string of
+/// 1..=512 chars, or no user) is "Session was not issued";
+/// transport/HTTP failures carry the facade CLI's generic account
+/// message. The terminal requirement itself is enforced by the
+/// CLI caller, as in the facade (`Login needs a terminal`).
+pub async fn login(
+    http: &reqwest::Client,
+    account_base: &str,
+    secrets_dir: &std::path::Path,
+    session_credential_ref: &str,
+    prompt: &mut dyn LoginPrompt,
+) -> Result<(), OpenBotError> {
+    let generic = || {
+        OpenBotError::Unavailable(
+            "Check account access, private file permissions and policy format.".into(),
+        )
+    };
+    crate::opencode::validate_credential_ref(session_credential_ref).map_err(|_| generic())?;
+    let device_path = secrets_dir.join(DEVICE_FILE_NAME);
+    if !device_path.is_file() {
+        write_private_file(&device_path, &uuid_v4_string()).map_err(|_| generic())?;
+    }
+    let email = prompt.email()?.trim().to_string();
+    let start = http
+        .post(format!("{account_base}/v1/auth/email/start"))
+        .header("Idempotency-Key", uuid_v4_string())
+        .json(&json!({"email": email}))
+        .send()
+        .await
+        .map_err(|_| generic())?;
+    let challenge: Value = start
+        .error_for_status()
+        .map_err(|_| generic())?
+        .json()
+        .await
+        .map_err(|_| generic())?;
+    let challenge_id = challenge
+        .get("challengeId")
+        .and_then(|v| v.as_str())
+        .ok_or_else(&generic)?;
+    let code = prompt.code()?.trim().to_string();
+    let device_id = read_private_file(&device_path).map_err(|_| generic())?;
+    let verify = http
+        .post(format!("{account_base}/v1/mobile-auth/email/verify"))
+        .json(&json!({
+            "challengeId": challenge_id,
+            "code": code,
+            "deviceId": device_id,
+            "deviceName": "Xibo portfolio MCP",
+            "platform": "unknown",
+        }))
+        .send()
+        .await
+        .map_err(|_| generic())?;
+    let response: Value = verify
+        .error_for_status()
+        .map_err(|_| generic())?
+        .json()
+        .await
+        .map_err(|_| generic())?;
+    let token = response.get("sessionToken").and_then(|v| v.as_str());
+    let user_ok = response
+        .get("user")
+        .is_some_and(|u| !u.is_null() && u.as_bool() != Some(false));
+    let Some(token) = token.filter(|t| !t.is_empty() && t.len() <= 512) else {
+        return Err(OpenBotError::Refused("Session was not issued".into()));
+    };
+    if !user_ok {
+        return Err(OpenBotError::Refused("Session was not issued".into()));
+    }
+    write_private_file(&secrets_dir.join(session_credential_ref), token).map_err(|_| generic())?;
+    Ok(())
+}
+
+/// One host's reconnect loop (channel_events `_loop`): connecting →
+/// connected (set by record) → retrying with doubling backoff; the
+/// delay resets to the initial value whenever the previous state
+/// was connected.
+async fn watch_host_loop(deps: WatchDeps, state: std::sync::Arc<WatchHostState>, host: String) {
+    let config = deps.config.clone();
+    set_watch_status(&deps.status, &host, json!({"state": "connecting"}));
+    let mut delay = config.backoff_initial;
+    let mut shutdown = deps.shutdown.clone();
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        let was_connected = watch_run_stream(&deps, &state, &host).await;
+        let _ = was_connected;
+        if *shutdown.borrow() {
+            break;
+        }
+        let prev = deps
+            .status
+            .lock()
+            .unwrap()
+            .get(&host)
+            .cloned()
+            .unwrap_or_else(|| json!({"state": "connecting"}));
+        if prev.get("state").and_then(|v| v.as_str()) == Some("connected") {
+            delay = config.backoff_initial;
+        }
+        let mut next = prev.as_object().cloned().unwrap_or_default();
+        next.insert("state".into(), json!("retrying"));
+        next.insert("retrySeconds".into(), json!(delay.as_secs()));
+        set_watch_status(&deps.status, &host, Value::Object(next));
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {},
+            _ = shutdown.changed() => break,
+        }
+        delay = std::cmp::min(config.backoff_max, delay * 2);
+    }
+}
+
+/// One connection attempt (channel_events `_stream`): open the
+/// watch, fold snapshot lines into the feed, resolve framed
+/// replies, run the roster probe on the facade's cadence. Returns
+/// whether the stream ever connected (a snapshot was recorded).
+/// Every exit path runs the facade's cleanup: readiness cleared,
+/// writer dropped, pending call failed with Disconnected, probe
+/// cancelled, roster row deleted, peer terminated.
+async fn watch_run_stream(
+    deps: &WatchDeps,
+    state: &std::sync::Arc<WatchHostState>,
+    host: &str,
+) -> bool {
+    let config = &deps.config;
+    let Ok(token) = (deps.session)() else {
+        return false;
+    };
+    let watch_line = json!({
+        "op": "watch", "hostId": host, "token": token, "fingerprint": state.pin,
+    });
+    let Ok(mut session) = deps.connector.connect(&watch_line).await else {
+        return false;
+    };
+    let mut reader = tokio::io::BufReader::new(&mut session.reader);
+    let mut connected = false;
+    let mut probe: Option<tokio::task::JoinHandle<()>> = None;
+    let mut probe_checked: Option<std::time::Instant> = None;
+    let mut shutdown = deps.shutdown.clone();
+    'read: loop {
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+        let read = tokio::select! {
+            r = tokio::time::timeout(config.read_timeout, reader.read_line(&mut line)) => r,
+            _ = shutdown.changed() => break 'read,
+        };
+        let size = match read {
+            Ok(Ok(size)) => size,
+            _ => break 'read,
+        };
+        if size == 0 || line.len() > WATCH_MAX_LINE {
+            break 'read;
+        }
+        let packet: Value = match serde_json::from_str(line.trim_end()) {
+            Ok(packet) => packet,
+            Err(_) => break 'read,
+        };
+        if let Some(reply_to) = packet.get("replyTo").and_then(|v| v.as_str()) {
+            let mut slot = state.pending.lock().await;
+            let matches = slot.as_ref().is_some_and(|(key, _)| key == reply_to);
+            if matches {
+                let (_, tx) = slot.take().expect("pending checked");
+                let _ = tx.send(Ok(packet));
+            }
+            continue;
+        }
+        let now = crate::util::now_secs();
+        let changes =
+            match apply_snapshot(&deps.store, &deps.status, host, &state.pin, &packet, now) {
+                Ok(changes) => changes,
+                Err(_) => break 'read,
+            };
+        if !connected {
+            // The facade publishes the pipe and readiness only
+            // after the first recorded snapshot.
+            *state.writer.lock().await = session.writer.take();
+            state.set_ready(true);
+            connected = true;
+        }
+        if let Some(sink) = &deps.sink {
+            for change in &changes {
+                sink.publish(host, change).await;
+            }
+        }
+        // Roster probe (channel_events `_probe`): after a snapshot,
+        // when the previous probe finished and the interval has
+        // elapsed, exercise the same framed call path with `agents`.
+        let probe_done = probe.as_ref().is_none_or(|handle| handle.is_finished());
+        let due = probe_checked.is_none_or(|checked| checked.elapsed() >= config.probe_interval);
+        if probe_done && due {
+            probe_checked = Some(std::time::Instant::now());
+            let probe_state = state.clone();
+            let probe_store = deps.store.clone();
+            let probe_host = host.to_string();
+            let probe_pin = state.pin.clone();
+            let probe_config = config.clone();
+            probe = Some(tokio::spawn(async move {
+                let command = json!({
+                    "op": "agents", "hostId": probe_host, "fingerprint": probe_pin,
+                });
+                match watch_framed_call(&probe_state, &probe_config, &command).await {
+                    Ok(result) => {
+                        let agents = result
+                            .get("agents")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.len() as i64)
+                            .unwrap_or(0);
+                        let _ = probe_store.set_roster_probe(
+                            &probe_host,
+                            &probe_pin,
+                            crate::util::now_secs(),
+                            agents,
+                        );
+                    }
+                    Err(_) => {
+                        let _ = probe_store.clear_roster_probe(&probe_host);
+                    }
+                }
+            }));
+        }
+    }
+    // Facade `_stream` finally block.
+    state.set_ready(false);
+    *state.writer.lock().await = None;
+    if let Some((_, tx)) = state.pending.lock().await.take() {
+        let _ = tx.send(Err(disconnected()));
+    }
+    if let Some(handle) = probe.take() {
+        handle.abort();
+    }
+    let _ = deps.store.clear_roster_probe(host);
+    session.terminate().await;
+    connected
+}
+
 impl HostTransport for NativePeerTransport {
     fn call<'a>(
         &'a self,
@@ -1365,12 +2168,25 @@ pub struct OpenBotModule {
     pub session_credential_ref: Option<String>,
     pub secrets_dir: Option<PathBuf>,
     pub policy: Option<Policy>,
+    /// Peer binary path, retained alongside the one-shot transport
+    /// so the watch supervisor can spawn long-lived framed peers
+    /// (phase 4). None when no peer is configured.
+    pub peer_binary: Option<PathBuf>,
+    /// Policy file path, retained so check_service can re-read the
+    /// policy from disk the way the facade's check does.
+    pub policy_path: Option<PathBuf>,
     /// Receipts + channel-feed store (state dir); None until
     /// OPENCODE_MCP_OPENBOT_STATE_DIR is configured and opens.
     pub store: Option<std::sync::Arc<OpenBotStore>>,
     /// Per-host channel-feed status (channel_events `status` map):
     /// in-memory only, exactly as in the facade.
-    pub event_status: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    pub event_status: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Value>>>,
+    /// Persistent peer watch jobs (phase 4); not running until
+    /// `start_watch` is called by the server lifecycle.
+    pub watch: WatchSupervisor,
+    /// Publisher for durable channel changes (MCP Events
+    /// `openbot.channel_changed`) when the knock module is present.
+    pub change_sink: Option<std::sync::Arc<dyn ChannelChangeSink>>,
 }
 
 impl OpenBotModule {
@@ -1388,14 +2204,16 @@ impl OpenBotModule {
             "transport_configured": self.transport.is_some(),
             "policy_configured": self.policy.is_some(),
             "store_configured": self.store.is_some(),
-            "note": "Phases 1-3 (issue #14): policy engine, core read tools, \
-                     send receipts/dedup, the channel-events feed and all \
-                     grant-gated operations tools ported; channel changes \
-                     also publish as the openbot.channel_changed MCP Events \
-                     type. Operations tools are listed only when a pinned \
-                     host's policy makes them visible. The persistent peer \
-                     watch jobs and the account login flow remain on the \
-                     checklist. Listing hosts does not establish connectivity.",
+            "note": "Phases 1-4 (issue #14): policy engine, core read tools, \
+                     send receipts/dedup, the channel-events feed, all \
+                     grant-gated operations tools, the persistent peer watch \
+                     jobs (dispatch routes through them when running) and the \
+                     account session surface (check_service, operator login) \
+                     ported; channel changes also publish as the \
+                     openbot.channel_changed MCP Events type. Operations tools \
+                     are listed only when a pinned host's policy makes them \
+                     visible. Remaining: the phase-5 dual-run diff before any \
+                     cutover. Listing hosts does not establish connectivity.",
         })
     }
 
@@ -1422,18 +2240,209 @@ impl OpenBotModule {
                 "OPENCODE_MCP_OPENBOT_SESSION_CREDENTIAL_REF not set".into(),
             )
         })?;
-        crate::opencode::validate_credential_ref(reference)
-            .map_err(|e| OpenBotError::NotConfigured(e.to_string()))?;
         let dir = self
             .secrets_dir
             .as_ref()
             .ok_or_else(|| OpenBotError::NotConfigured("no secrets directory configured".into()))?;
-        // Facade parity: the session file must be private (bridge.private_text).
-        read_private_file(&dir.join(reference)).map_err(|_| {
-            OpenBotError::NotConfigured(
-                "Dedicated OpenBot sign-in required on the service host.".into(),
-            )
-        })
+        read_session_token(dir, reference)
+    }
+
+    /// Session file path when both halves of the credential_ref
+    /// configuration are present (check_service's existence probe,
+    /// the watch start gate).
+    fn session_file_path(&self) -> Option<PathBuf> {
+        match (&self.secrets_dir, &self.session_credential_ref) {
+            (Some(dir), Some(reference)) => Some(dir.join(reference)),
+            _ => None,
+        }
+    }
+
+    /// Start the persistent peer watch jobs, mirroring the facade's
+    /// lifespan start (web.py): only when the module is configured
+    /// (peer binary + policy + store) AND a session file exists.
+    /// The loops own themselves from here; `stop_watch` mirrors
+    /// the facade's lifespan teardown. Starting is a no-op when
+    /// already running or when there is no Tokio runtime to spawn
+    /// into (unit-test construction outside a runtime).
+    pub fn start_watch(&self) {
+        let (Some(binary), Some(policy), Some(store)) = (
+            self.peer_binary.clone(),
+            self.policy.clone(),
+            self.store.clone(),
+        ) else {
+            return;
+        };
+        match self.session_file_path() {
+            Some(path) if path.is_file() => {}
+            _ => return,
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            tracing::warn!("openbot watch not started: no Tokio runtime in scope");
+            return;
+        }
+        let secrets_dir = self.secrets_dir.clone();
+        let credential_ref = self.session_credential_ref.clone();
+        let session: std::sync::Arc<dyn Fn() -> Result<String, OpenBotError> + Send + Sync> =
+            std::sync::Arc::new(move || {
+                let (Some(dir), Some(reference)) = (&secrets_dir, &credential_ref) else {
+                    return Err(OpenBotError::NotConfigured(
+                        "openbot session not configured".into(),
+                    ));
+                };
+                read_session_token(dir, reference)
+            });
+        let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        self.watch.start(WatchDeps {
+            policy,
+            store,
+            session,
+            connector: std::sync::Arc::new(PeerWatchConnector::new(binary)),
+            status: self.event_status.clone(),
+            sink: self.change_sink.clone(),
+            config: WatchConfig::default(),
+            shutdown: shutdown_rx,
+        });
+    }
+
+    /// Start watch jobs with explicit dependencies (tests: mock
+    /// connectors, fast timings). Same gating as `start_watch`
+    /// minus configuration/session-file checks.
+    pub fn start_watch_with(
+        &self,
+        connector: std::sync::Arc<dyn WatchConnector>,
+        session: std::sync::Arc<dyn Fn() -> Result<String, OpenBotError> + Send + Sync>,
+        config: WatchConfig,
+    ) {
+        let (Some(policy), Some(store)) = (self.policy.clone(), self.store.clone()) else {
+            return;
+        };
+        let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        self.watch.start(WatchDeps {
+            policy,
+            store,
+            session,
+            connector,
+            status: self.event_status.clone(),
+            sink: self.change_sink.clone(),
+            config,
+            shutdown: shutdown_rx,
+        });
+    }
+
+    /// Stop the watch jobs (facade lifespan teardown).
+    pub async fn stop_watch(&self) {
+        self.watch.stop().await;
+    }
+
+    /// Port of bridge.check_service's account/host half: session
+    /// presence, host discovery, and per-host fingerprint
+    /// re-verification with agent counts, in the facade's report
+    /// shape. The facade's first half (anonymous-401 + MCP
+    /// handshake against its loopback bearer-key wrapper) targets
+    /// facade-local plumbing that is not ported by design — this
+    /// server's anonymous rejection is its OAuth facade + the
+    /// binary's healthcheck — so the report carries the module's
+    /// identity and core tool set instead, and the account states
+    /// (`login_required`, `discovery_failed`, `connected`) and the
+    /// verified/failed/optional_unavailable split mirror the
+    /// facade exactly, including its exit-code mapping
+    /// (`check_exit_code`). One further difference, noted in issue
+    /// #14: the facade re-reads policy.json from disk inside the
+    /// check; this port re-reads the configured policy file when a
+    /// path is known and otherwise uses the loaded policy.
+    pub async fn check_service(&self) -> Result<Value, OpenBotError> {
+        let mut tools: Vec<&str> = CORE_TOOLS.to_vec();
+        tools.sort_unstable();
+        let mut report = json!({
+            "mcp": "Xibo OpenBot",
+            "tools": tools,
+        });
+        // Facade: `if not (state / "session").exists()` — presence
+        // only; content problems surface at discovery, as there.
+        let session_present = self.session_file_path().is_some_and(|path| path.is_file());
+        if !session_present {
+            report["account"] = json!("login_required");
+            return Ok(report);
+        }
+        let discovered = match self.list_hosts().await {
+            Ok(value) => value,
+            Err(_) => {
+                report["account"] = json!("discovery_failed");
+                return Ok(report);
+            }
+        };
+        let known: Vec<Value> = discovered
+            .get("hosts")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        report["account"] = json!("connected");
+        report["enrolled"] = json!(known.len());
+        report["verified"] = json!([]);
+        report["failed"] = json!([]);
+        report["optional_unavailable"] = json!([]);
+        // Policy for verification: re-read from disk when a path is
+        // configured (facade behaviour); a present-but-unreadable or
+        // invalid file fails the check the way the facade's
+        // model_validate failure does.
+        let policy = match &self.policy_path {
+            Some(path) if path.is_file() => Some(
+                read_private_file(path)
+                    .and_then(|text| Policy::from_json(&text))
+                    .map_err(|_| {
+                        OpenBotError::Unavailable(
+                            "Private MCP handshake failed. Check the service, port and key file."
+                                .into(),
+                        )
+                    })?,
+            ),
+            _ => self.policy.clone(),
+        };
+        if let Some(policy) = policy {
+            let fingerprints: std::collections::HashMap<&str, &str> = known
+                .iter()
+                .filter_map(|h| Some((h.get("hostId")?.as_str()?, h.get("fingerprint")?.as_str()?)))
+                .collect();
+            for (host_id, host) in &policy.hosts {
+                // Optional means an unreachable machine is
+                // acceptable. A different identity at a previously
+                // pinned ID always fails the check.
+                if let Some(found) = fingerprints.get(host_id.as_str())
+                    && *found != host.fingerprint
+                {
+                    report["failed"]
+                        .as_array_mut()
+                        .expect("array")
+                        .push(json!(host_id));
+                    continue;
+                }
+                match self.list_agents(host_id).await {
+                    Ok(result) => {
+                        let agents = result
+                            .get("agents")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        report["verified"]
+                            .as_array_mut()
+                            .expect("array")
+                            .push(json!({"host": host_id, "agents": agents}));
+                    }
+                    Err(_) => {
+                        let key = if host.required {
+                            "failed"
+                        } else {
+                            "optional_unavailable"
+                        };
+                        report[key]
+                            .as_array_mut()
+                            .expect("array")
+                            .push(json!(host_id));
+                    }
+                }
+            }
+        }
+        Ok(report)
     }
 
     fn transport(&self) -> Result<&std::sync::Arc<dyn HostTransport>, OpenBotError> {
@@ -1451,12 +2460,15 @@ impl OpenBotModule {
     }
 
     /// bridge.Bridge.run for one core op: policy gate first (no I/O on a
-    /// refusal), then the session token is attached and the transport is
-    /// called. The facade routes calls through its persistent
-    /// channel-events peer jobs when they are running (bridge.dispatch);
-    /// those jobs are not ported yet (they need a long-lived framed peer
-    /// process), so calls go directly to the transport, as the facade's
-    /// do when no jobs exist (noted in issue #14).
+    /// refusal), then dispatch. The facade routes calls through its
+    /// persistent channel-events peer jobs when they are running
+    /// (bridge.dispatch, phase 4 port): the framed call carries no
+    /// token — the watch process already holds the session. When no
+    /// watch jobs are running, the session token is attached and the
+    /// one-shot transport is called, as the facade does then. The
+    /// session is read before dispatch either way (bridge.run reads
+    /// its session file first), so a missing session refuses even a
+    /// watch-routed call.
     pub async fn run_core(
         &self,
         op: &str,
@@ -1473,6 +2485,9 @@ impl OpenBotModule {
         })?;
         let mut query = prepare_query(policy, op, host_id, args)?;
         let token = self.session_token()?;
+        if self.watch.is_running() {
+            return self.watch.call(host_id.unwrap_or_default(), &query).await;
+        }
         query["token"] = json!(token);
         self.transport()?.call(query).await
     }
@@ -1529,8 +2544,16 @@ impl OpenBotModule {
                 return Err(uncertain());
             }
         }
-        query["token"] = json!(token);
-        let result = match self.transport()?.call(query.clone()).await {
+        // Dispatch (bridge.dispatch): through the watch peer when
+        // jobs are running (no token in the framed command), else
+        // the one-shot transport with the token attached.
+        let dispatched = if self.watch.is_running() {
+            self.watch.call(host_id.unwrap_or_default(), &query).await
+        } else {
+            query["token"] = json!(token);
+            self.transport()?.call(query.clone()).await
+        };
+        let result = match dispatched {
             Ok(result) => result,
             // A peer preflight refusal is safe to surface as-is; the
             // reservation stays for the same UUID + inputs.
@@ -1625,11 +2648,10 @@ impl OpenBotModule {
     /// Port of ChannelEvents.record as an ingest API: fold one peer
     /// snapshot for a pinned host into the durable feed and refresh
     /// the host's in-memory status. Returns the change records the
-    /// snapshot produced (the publisher's delivery payloads). The
-    /// persistent watch loop that produces snapshots in the facade
-    /// needs a long-lived framed peer process; the one-shot
-    /// NativePeerTransport is unchanged this phase, so snapshots are
-    /// ingested through here (tests, and the future watch job).
+    /// snapshot produced (the publisher's delivery payloads). Since
+    /// phase 4 the watch jobs produce snapshots live through the
+    /// same `apply_snapshot` path; this API remains for tests and
+    /// operator-driven ingestion.
     pub fn ingest_snapshot(
         &self,
         host_id: &str,
@@ -1644,37 +2666,16 @@ impl OpenBotModule {
             .hosts
             .get(host_id)
             .ok_or_else(|| OpenBotError::Refused("Host is not pinned".into()))?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let changes = self
-            .store()?
-            .record_snapshot(host_id, &host.fingerprint, packet, now)?;
-        let rooms = packet
-            .get("rooms")
-            .and_then(|v| v.as_array())
-            .map(|r| r.len())
-            .unwrap_or(0);
-        let active = packet
-            .get("rooms")
-            .and_then(|v| v.as_array())
-            .map(|rs| {
-                rs.iter()
-                    .filter(|r| !r.get("archived").and_then(|v| v.as_bool()).unwrap_or(false))
-                    .count()
-            })
-            .unwrap_or(0);
-        self.event_status.lock().unwrap().insert(
-            host_id.to_string(),
-            json!({
-                "state": "connected",
-                "lastSync": now,
-                "channels": rooms,
-                "activeChannels": active,
-            }),
-        );
-        Ok(changes)
+        let fingerprint = host.fingerprint.clone();
+        let now = crate::util::now_secs();
+        apply_snapshot(
+            self.store()?,
+            &self.event_status,
+            host_id,
+            &fingerprint,
+            packet,
+            now,
+        )
     }
 
     /// Port of the facade's read_channel_events tool:
@@ -2807,6 +3808,1041 @@ pub fn any_host_visible(policy: Option<&Policy>, op: &str) -> bool {
 mod tests {
     use super::*;
 
+    // ---- Phase 4 (issue #14): watch jobs + account surface ----
+
+    fn one_host_policy() -> Policy {
+        Policy::from_json(
+            &json!({"hosts": {"one": {
+                "fingerprint": "d".repeat(64),
+                "send_to": ["a"],
+                "channel_send_to": ["room"],
+                "operations": {"inspect": true},
+            }}})
+            .to_string(),
+        )
+        .unwrap()
+    }
+
+    fn fast_watch_config() -> WatchConfig {
+        WatchConfig {
+            read_timeout: Duration::from_secs(5),
+            call_timeout: Duration::from_secs(3),
+            probe_interval: Duration::from_millis(50),
+            backoff_initial: Duration::from_millis(20),
+            backoff_max: Duration::from_millis(40),
+        }
+    }
+
+    /// Counting one-shot transport: watch tests assert it is never
+    /// called while watch jobs are running (the facade's
+    /// `self.calls == []` in the peer test).
+    struct CountingTransport {
+        calls: std::sync::Mutex<Vec<Value>>,
+    }
+
+    impl HostTransport for CountingTransport {
+        fn call<'a>(
+            &'a self,
+            query: Value,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Value, OpenBotError>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                self.calls.lock().unwrap().push(query);
+                Err(OpenBotError::Unavailable(
+                    "one-shot transport must not be used".into(),
+                ))
+            })
+        }
+    }
+
+    fn watch_test_module(
+        dir: &std::path::Path,
+        policy: Policy,
+    ) -> (OpenBotModule, std::sync::Arc<CountingTransport>) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let session = dir.join("session");
+        std::fs::write(&session, "fixture-session").unwrap();
+        std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let counting = std::sync::Arc::new(CountingTransport {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let module = OpenBotModule {
+            transport: Some(counting.clone() as std::sync::Arc<dyn HostTransport>),
+            session_credential_ref: Some("session".into()),
+            secrets_dir: Some(dir.to_path_buf()),
+            policy: Some(policy),
+            store: Some(std::sync::Arc::new(
+                OpenBotStore::open(&dir.join("receipts.sqlite")).unwrap(),
+            )),
+            event_status: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            peer_binary: None,
+            policy_path: None,
+            watch: WatchSupervisor::default(),
+            change_sink: None,
+        };
+        (module, counting)
+    }
+
+    async fn wait_until(mut check: impl FnMut() -> bool, what: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while !check() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// In-process framed peer: each connect hands the test a fresh
+    /// duplex peer end; the test drives lines itself.
+    struct DuplexConnector {
+        peers: std::sync::Arc<std::sync::Mutex<Vec<tokio::io::DuplexStream>>>,
+        watch_lines: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    }
+
+    impl WatchConnector for DuplexConnector {
+        fn connect<'a>(
+            &'a self,
+            watch_line: &'a Value,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<WatchSession, OpenBotError>> + Send + 'a>,
+        > {
+            let peers = self.peers.clone();
+            let watch_lines = self.watch_lines.clone();
+            let watch_line = watch_line.clone();
+            Box::pin(async move {
+                watch_lines.lock().unwrap().push(watch_line);
+                let (server, peer) = tokio::io::duplex(64 * 1024);
+                peers.lock().unwrap().push(peer);
+                let (reader, writer) = tokio::io::split(server);
+                Ok(WatchSession {
+                    reader: Box::new(reader),
+                    writer: Some(Box::new(writer)),
+                    child: None,
+                })
+            })
+        }
+    }
+
+    type SharedPeers = std::sync::Arc<std::sync::Mutex<Vec<tokio::io::DuplexStream>>>;
+    type SharedLines = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+
+    fn duplex_connector() -> (std::sync::Arc<DuplexConnector>, SharedPeers, SharedLines) {
+        let peers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let watch_lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let connector = std::sync::Arc::new(DuplexConnector {
+            peers: peers.clone(),
+            watch_lines: watch_lines.clone(),
+        });
+        (connector, peers, watch_lines)
+    }
+
+    struct PeerIo {
+        reader: tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    }
+
+    fn peer_io(stream: tokio::io::DuplexStream) -> PeerIo {
+        let (read_half, write_half) = tokio::io::split(stream);
+        PeerIo {
+            reader: tokio::io::BufReader::new(read_half),
+            writer: write_half,
+        }
+    }
+
+    impl PeerIo {
+        async fn send(&mut self, value: &Value) {
+            use tokio::io::AsyncWriteExt;
+            let mut line = serde_json::to_vec(value).unwrap();
+            line.push(b'\n');
+            self.writer.write_all(&line).await.unwrap();
+            self.writer.flush().await.unwrap();
+        }
+
+        async fn next_call(&mut self) -> Value {
+            use tokio::io::AsyncBufReadExt;
+            let mut line = String::new();
+            let size =
+                tokio::time::timeout(Duration::from_secs(5), self.reader.read_line(&mut line))
+                    .await
+                    .expect("peer call timed out")
+                    .unwrap();
+            assert!(size > 0, "peer stream closed while awaiting a call");
+            serde_json::from_str(&line).unwrap()
+        }
+    }
+
+    fn snapshot(rooms: Vec<Value>, trigger: &str) -> Value {
+        json!({"trigger": trigger, "rooms": rooms})
+    }
+
+    fn room_row(signature: &str, revision: i64) -> Value {
+        json!({
+            "id": "room", "name": "A room", "revision": revision,
+            "signature": signature, "activeTasks": 2, "archived": false,
+            "status": "completed", "lastAt": "2026-12-17T00:00:00Z",
+        })
+    }
+
+    #[tokio::test]
+    async fn watch_framed_call_validates_peer_context() {
+        let state = WatchHostState::new("d".repeat(64));
+        let config = fast_watch_config();
+        // A token key in the command is refused before any I/O
+        // (ChannelEvents.call's 'Invalid peer context').
+        let err = watch_framed_call(
+            &state,
+            &config,
+            &json!({"op": "agents", "hostId": "one", "fingerprint": "d".repeat(64), "token": "x"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Invalid peer context"), "{err}");
+        // Wrong fingerprint: same refusal.
+        let err = watch_framed_call(
+            &state,
+            &config,
+            &json!({"op": "agents", "hostId": "one", "fingerprint": "e".repeat(64)}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Invalid peer context"), "{err}");
+        // Valid context but no stream: readiness wait fails closed
+        // once the state is dropped / call times out — here the
+        // sender is alive but never ready, so the call timeout
+        // surfaces instead of a silent success.
+        let mut config = fast_watch_config();
+        config.call_timeout = Duration::from_millis(60);
+        let err = watch_framed_call(
+            &state,
+            &config,
+            &json!({"op": "agents", "hostId": "one", "fingerprint": "d".repeat(64)}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn watch_duplex_flow_dispatch_receipts_and_disconnect() {
+        let dir = std::env::temp_dir().join(format!("openbot-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (module, counting) = watch_test_module(&dir, one_host_policy());
+        let (connector, peers, watch_lines) = duplex_connector();
+        module.start_watch_with(
+            connector,
+            std::sync::Arc::new(|| Ok("fixture-session".to_string())),
+            fast_watch_config(),
+        );
+        assert!(module.watch.is_running());
+
+        // Peer driver: baseline snapshot, then answer framed calls
+        // until told to disconnect.
+        let driver_peers = peers.clone();
+        let driver = tokio::spawn(async move {
+            wait_until(
+                || !driver_peers.lock().unwrap().is_empty(),
+                "watch connection",
+            )
+            .await;
+            let stream = driver_peers.lock().unwrap().remove(0);
+            let mut io = peer_io(stream);
+            io.send(&snapshot(vec![room_row(&"a".repeat(64), 4)], "sync"))
+                .await;
+            loop {
+                let frame = io.next_call().await;
+                let command = &frame["command"];
+                let call_id = frame["callId"].as_str().unwrap().to_string();
+                match command["op"].as_str().unwrap_or_default() {
+                    "agents" => {
+                        io.send(&json!({"replyTo": call_id, "result":
+                            {"agents": [{"id": "a", "name": "Agent"}]}}))
+                            .await;
+                    }
+                    "channels" => {
+                        io.send(&json!({"replyTo": call_id, "result": {"channels": []}}))
+                            .await;
+                    }
+                    "channel_send" => {
+                        if command["text"].as_str() == Some("disconnect") {
+                            // Peer dies mid-call: no reply, stream ends.
+                            return;
+                        }
+                        io.send(&json!({"replyTo": call_id, "result": {
+                            "accepted": true,
+                            "channelId": command["channelId"],
+                            "clientMessageId": command["clientMessageId"],
+                        }}))
+                        .await;
+                    }
+                    other => {
+                        io.send(&json!({"replyTo": call_id, "error": "request_failed"}))
+                            .await;
+                        let _ = other;
+                    }
+                }
+            }
+        });
+
+        // The watch request itself: op + pin + session token, and
+        // nothing else (no credentials anywhere else in the flow).
+        wait_until(|| !watch_lines.lock().unwrap().is_empty(), "watch line").await;
+        {
+            let lines = watch_lines.lock().unwrap();
+            assert_eq!(lines[0]["op"], json!("watch"));
+            assert_eq!(lines[0]["hostId"], json!("one"));
+            assert_eq!(lines[0]["token"], json!("fixture-session"));
+            assert_eq!(lines[0]["fingerprint"], json!("d".repeat(64)));
+        }
+
+        // Dispatch routes through the watch: reads succeed while
+        // the one-shot transport is never touched.
+        let agents = module.list_agents("one").await.unwrap();
+        assert_eq!(agents["agents"][0]["id"], json!("a"));
+        let channels = module.list_channels("one", false).await.unwrap();
+        assert_eq!(channels["channels"], json!([]));
+        assert!(counting.calls.lock().unwrap().is_empty());
+
+        // The baseline landed: the host status in the read shape
+        // reads connected with the room count (the facade's
+        // record() status), before any change events exist.
+        let events = module.read_channel_events(0, 10).unwrap();
+        assert_eq!(events["hosts"][0]["state"], json!("connected"));
+        assert_eq!(events["hosts"][0]["channels"], json!(1));
+
+        // Receipted send through the framed path.
+        let uuid = "123e4567-e89b-42d3-a456-426614174001";
+        let receipt = module
+            .send_channel_message("one", "room", uuid, "hello", None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(receipt["accepted"], json!(true));
+        assert!(counting.calls.lock().unwrap().is_empty());
+
+        // Roster probe row appears (probe uses the same framed
+        // path; agents count 1).
+        let store = module.store.clone().unwrap();
+        wait_until(
+            || store.roster_probe("one").is_some_and(|(_, _, n)| n == 1),
+            "roster probe row",
+        )
+        .await;
+
+        // Disconnect during a receipted send: uncertain, and the
+        // retry with the same UUID stays uncertain — never resent.
+        let uuid2 = "123e4567-e89b-42d3-a456-426614174002";
+        let err = module
+            .send_channel_message("one", "room", uuid2, "disconnect", None, None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("uncertain"), "{err}");
+        let err = module
+            .send_channel_message("one", "room", uuid2, "disconnect", None, None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("uncertain"), "{err}");
+        assert!(counting.calls.lock().unwrap().is_empty());
+
+        module.stop_watch().await;
+        assert!(!module.watch.is_running());
+        driver.abort();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn watch_reconnects_and_status_exposes_staleness() {
+        let dir = std::env::temp_dir().join(format!("openbot-watch2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (module, _counting) = watch_test_module(&dir, one_host_policy());
+
+        // Before start: the facade's not_started surface.
+        let events = module.read_channel_events(0, 10).unwrap();
+        assert_eq!(events["hosts"][0]["state"], json!("not_started"));
+
+        // First connection EOFs immediately; second is driven.
+        struct FlakyConnector {
+            attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            peers: std::sync::Arc<std::sync::Mutex<Vec<tokio::io::DuplexStream>>>,
+        }
+        impl WatchConnector for FlakyConnector {
+            fn connect<'a>(
+                &'a self,
+                _watch_line: &'a Value,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<WatchSession, OpenBotError>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                let attempts = self.attempts.clone();
+                let peers = self.peers.clone();
+                Box::pin(async move {
+                    let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let (server, peer) = tokio::io::duplex(64 * 1024);
+                    if attempt == 0 {
+                        drop(peer); // immediate EOF: stream dies
+                    } else {
+                        peers.lock().unwrap().push(peer);
+                    }
+                    let (reader, writer) = tokio::io::split(server);
+                    Ok(WatchSession {
+                        reader: Box::new(reader),
+                        writer: Some(Box::new(writer)),
+                        child: None,
+                    })
+                })
+            }
+        }
+        let peers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let connector = std::sync::Arc::new(FlakyConnector {
+            attempts: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            peers: peers.clone(),
+        });
+        module.start_watch_with(
+            connector,
+            std::sync::Arc::new(|| Ok("fixture-session".to_string())),
+            fast_watch_config(),
+        );
+
+        // While the peer is down the read shape says so: state
+        // retrying with a retrySeconds field — no silent stale feed.
+        wait_until(
+            || {
+                module
+                    .read_channel_events(0, 10)
+                    .map(|e| {
+                        e["hosts"][0]["state"] == json!("retrying")
+                            && e["hosts"][0].get("retrySeconds").is_some()
+                    })
+                    .unwrap_or(false)
+            },
+            "retrying status",
+        )
+        .await;
+
+        // The reconnect delivers a snapshot: status flips to
+        // connected with a lastSync stamp.
+        wait_until(|| !peers.lock().unwrap().is_empty(), "reconnect peer").await;
+        let stream = peers.lock().unwrap().remove(0);
+        let mut io = peer_io(stream);
+        io.send(&snapshot(vec![room_row(&"a".repeat(64), 4)], "sync"))
+            .await;
+        wait_until(
+            || {
+                module
+                    .read_channel_events(0, 10)
+                    .map(|e| {
+                        e["hosts"][0]["state"] == json!("connected")
+                            && e["hosts"][0].get("lastSync").is_some()
+                    })
+                    .unwrap_or(false)
+            },
+            "connected status",
+        )
+        .await;
+
+        module.stop_watch().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn watch_pin_change_resets_baseline() {
+        let dir = std::env::temp_dir().join(format!("openbot-watch3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Generation 1 under pin d…: baseline (silent), then one
+        // change.
+        let (module, _c) = watch_test_module(&dir, one_host_policy());
+        let (connector, peers, _lines) = duplex_connector();
+        module.start_watch_with(
+            connector,
+            std::sync::Arc::new(|| Ok("fixture-session".to_string())),
+            fast_watch_config(),
+        );
+        wait_until(|| !peers.lock().unwrap().is_empty(), "gen1 peer").await;
+        let stream = peers.lock().unwrap().remove(0);
+        let mut io = peer_io(stream);
+        io.send(&snapshot(vec![room_row(&"a".repeat(64), 4)], "sync"))
+            .await;
+        io.send(&snapshot(vec![room_row(&"b".repeat(64), 5)], "event"))
+            .await;
+        wait_until(
+            || {
+                module
+                    .read_channel_events(0, 10)
+                    .map(|e| e["events"].as_array().map(|a| a.len()) == Some(1))
+                    .unwrap_or(false)
+            },
+            "one recorded change",
+        )
+        .await;
+        module.stop_watch().await;
+        drop(module);
+
+        // Generation 2: same store file, new pin e… — the facade's
+        // record() treats the first snapshot under the new pin as a
+        // silent baseline, and reads under the new pin see none of
+        // the old pin's changes.
+        let mut policy2 = one_host_policy();
+        policy2.hosts.get_mut("one").unwrap().fingerprint = "e".repeat(64);
+        let (module2, _c2) = watch_test_module(&dir, policy2);
+        let (connector2, peers2, _l2) = duplex_connector();
+        module2.start_watch_with(
+            connector2,
+            std::sync::Arc::new(|| Ok("fixture-session".to_string())),
+            fast_watch_config(),
+        );
+        wait_until(|| !peers2.lock().unwrap().is_empty(), "gen2 peer").await;
+        let stream2 = peers2.lock().unwrap().remove(0);
+        let mut io2 = peer_io(stream2);
+        io2.send(&snapshot(vec![room_row(&"b".repeat(64), 5)], "sync"))
+            .await;
+        // Give the stream a beat to fold the snapshot, then check.
+        wait_until(
+            || {
+                module2
+                    .read_channel_events(0, 10)
+                    .map(|e| e["hosts"][0]["state"] == json!("connected"))
+                    .unwrap_or(false)
+            },
+            "gen2 connected",
+        )
+        .await;
+        let events = module2.read_channel_events(0, 10).unwrap();
+        assert_eq!(events["events"], json!([]), "new pin baseline is silent");
+        module2.stop_watch().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn watch_mock_peer_process_flow() {
+        // Mirror of the facade's test_one_peer_handles_health_and_
+        // tools_ignores_stray_replies, over a real Node child
+        // process speaking the framed protocol.
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("node not available; skipping mock peer process test");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("openbot-watch4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = dir.join("fixture.mjs");
+        std::fs::write(
+            &fixture,
+            r#"
+import {createInterface} from 'node:readline';
+const lines=createInterface({input:process.stdin,crlfDelay:Infinity});
+let n=0;
+for await(const line of lines) {
+  const q=JSON.parse(line);
+  if(!n++) {
+    if(q.op!=='watch'||q.token!=='fixture-session')process.exit(2);
+    console.log(JSON.stringify({trigger:'sync',rooms:[]}));
+    continue;
+  }
+  const a=q.command;
+  if(a.hostId!=='one'||a.token)process.exit(3);
+  console.log(JSON.stringify({replyTo:'old',result:{agents:[]}}));
+  if(a.op==='channel_send'&&a.text==='disconnect')process.exit(1);
+  const result=a.op==='agents'?{agents:[{name:'lead'}]}:a.op==='channel_send'?
+    {accepted:true,channelId:a.channelId,clientMessageId:a.clientMessageId}:{channels:[]};
+  console.log(JSON.stringify({replyTo:q.callId,result}));
+}
+"#,
+        )
+        .unwrap();
+        let (module, counting) = watch_test_module(&dir, one_host_policy());
+        module.start_watch_with(
+            std::sync::Arc::new(PeerWatchConnector::new(fixture)),
+            std::sync::Arc::new(|| Ok("fixture-session".to_string())),
+            fast_watch_config(),
+        );
+
+        // One peer handles health and tools; stray replies ignored.
+        let agents = module.list_agents("one").await.unwrap();
+        assert_eq!(agents, json!({"agents": [{"name": "lead"}]}));
+        let channels = module.list_channels("one", false).await.unwrap();
+        assert_eq!(channels, json!({"channels": []}));
+        let store = module.store.clone().unwrap();
+        wait_until(
+            || store.roster_probe("one").is_some_and(|(_, _, n)| n == 1),
+            "roster probe row",
+        )
+        .await;
+
+        let uuid = "123e4567-e89b-42d3-a456-426614174003";
+        let receipt = module
+            .send_channel_message("one", "room", uuid, "one", None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(receipt["accepted"], json!(true));
+        // Same UUID, different room: refused (grant/digest), never resent.
+        let err = module
+            .send_channel_message("one", "another", uuid, "one", None, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("not allowed") || err.to_string().contains("already bound"),
+            "{err}"
+        );
+        let uuid2 = "123e4567-e89b-42d3-a456-426614174004";
+        let err = module
+            .send_channel_message("one", "room", uuid2, "disconnect", None, None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("uncertain"), "{err}");
+        let err = module
+            .send_channel_message("one", "room", uuid2, "disconnect", None, None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("uncertain"), "{err}");
+        assert!(counting.calls.lock().unwrap().is_empty());
+
+        module.stop_watch().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- check_service (mirror of test_bridge.py's check cases) ----
+
+    struct CheckTransport {
+        hosts: Result<Value, OpenBotError>,
+        agents_error_hosts: std::sync::Mutex<Vec<String>>,
+        calls: std::sync::Mutex<Vec<Value>>,
+    }
+
+    impl HostTransport for CheckTransport {
+        fn call<'a>(
+            &'a self,
+            query: Value,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Value, OpenBotError>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                self.calls.lock().unwrap().push(query.clone());
+                match query["op"].as_str().unwrap_or_default() {
+                    "hosts" => match &self.hosts {
+                        Ok(value) => Ok(value.clone()),
+                        Err(_) => Err(OpenBotError::Unavailable("discovery down".into())),
+                    },
+                    "agents" => {
+                        let host = query["hostId"].as_str().unwrap_or_default();
+                        if self
+                            .agents_error_hosts
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .any(|h| h == host)
+                        {
+                            return Err(OpenBotError::Unavailable("host down".into()));
+                        }
+                        Ok(json!({"agents": [{"id": "a", "name": "Agent"}]}))
+                    }
+                    _ => Err(OpenBotError::Unavailable("unexpected op".into())),
+                }
+            })
+        }
+    }
+
+    fn check_test_module(
+        dir: &std::path::Path,
+        policy: Policy,
+        transport: CheckTransport,
+        with_session: bool,
+    ) -> OpenBotModule {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        if with_session {
+            let session = dir.join("session");
+            std::fs::write(&session, "fixture-session").unwrap();
+            std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        OpenBotModule {
+            transport: Some(std::sync::Arc::new(transport) as std::sync::Arc<dyn HostTransport>),
+            session_credential_ref: Some("session".into()),
+            secrets_dir: Some(dir.to_path_buf()),
+            policy: Some(policy),
+            store: Some(std::sync::Arc::new(
+                OpenBotStore::open(&dir.join("receipts.sqlite")).unwrap(),
+            )),
+            event_status: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            peer_binary: None,
+            policy_path: None,
+            watch: WatchSupervisor::default(),
+            change_sink: None,
+        }
+    }
+
+    fn policy_with(hosts: Value) -> Policy {
+        Policy::from_json(&json!({"hosts": hosts}).to_string()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn check_service_reports_connected_and_verified() {
+        let dir = std::env::temp_dir().join(format!("openbot-check1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let transport = CheckTransport {
+            hosts: Ok(json!({"hosts": [
+                {"hostId": "one", "fingerprint": "d".repeat(64)},
+            ]})),
+            agents_error_hosts: std::sync::Mutex::new(Vec::new()),
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let module = check_test_module(&dir, one_host_policy(), transport, true);
+        let report = module.check_service().await.unwrap();
+        assert_eq!(report["account"], json!("connected"));
+        assert_eq!(report["enrolled"], json!(1));
+        assert_eq!(report["verified"], json!([{"host": "one", "agents": 1}]));
+        assert_eq!(report["failed"], json!([]));
+        assert_eq!(report["optional_unavailable"], json!([]));
+        assert_eq!(check_exit_code(&report), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn check_service_fingerprint_mismatch_always_fails() {
+        let dir = std::env::temp_dir().join(format!("openbot-check2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Pin a*64 (optional host) while discovery reports d*64 at
+        // the same ID: a different identity at a pinned ID fails
+        // even for an optional host (facade check case).
+        let policy = policy_with(json!({"one": {
+            "fingerprint": "a".repeat(64), "required": false,
+            "send_to": ["a"], "channel_send_to": ["room"],
+            "operations": {"inspect": true},
+        }}));
+        let transport = CheckTransport {
+            hosts: Ok(json!({"hosts": [
+                {"hostId": "one", "fingerprint": "d".repeat(64)},
+            ]})),
+            agents_error_hosts: std::sync::Mutex::new(Vec::new()),
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let module = check_test_module(&dir, policy, transport, true);
+        let report = module.check_service().await.unwrap();
+        assert_eq!(report["failed"], json!(["one"]));
+        assert_eq!(report["verified"], json!([]));
+        assert_eq!(check_exit_code(&report), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn check_service_optional_vs_required_unavailable() {
+        for (required, expect_failed) in [(false, false), (true, true)] {
+            let dir = std::env::temp_dir()
+                .join(format!("openbot-check3-{}-{required}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let policy = policy_with(json!({
+                "one": {
+                    "fingerprint": "d".repeat(64),
+                    "send_to": ["a"], "channel_send_to": ["room"],
+                    "operations": {"inspect": true},
+                },
+                "asleep": {
+                    "fingerprint": "a".repeat(64), "required": required,
+                    "send_to": ["a"], "channel_send_to": ["room"],
+                    "operations": {"inspect": true},
+                },
+            }));
+            let transport = CheckTransport {
+                hosts: Ok(json!({"hosts": [
+                    {"hostId": "one", "fingerprint": "d".repeat(64)},
+                ]})),
+                agents_error_hosts: std::sync::Mutex::new(vec!["asleep".to_string()]),
+                calls: std::sync::Mutex::new(Vec::new()),
+            };
+            let module = check_test_module(&dir, policy, transport, true);
+            let report = module.check_service().await.unwrap();
+            assert_eq!(report["verified"], json!([{"host": "one", "agents": 1}]));
+            if expect_failed {
+                assert_eq!(report["failed"], json!(["asleep"]));
+                assert_eq!(report["optional_unavailable"], json!([]));
+                assert_eq!(check_exit_code(&report), 1);
+            } else {
+                assert_eq!(report["failed"], json!([]));
+                assert_eq!(report["optional_unavailable"], json!(["asleep"]));
+                assert_eq!(check_exit_code(&report), 0);
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn check_service_login_required_and_discovery_failed() {
+        // No session file: login_required, exit 2, no transport use.
+        let dir = std::env::temp_dir().join(format!("openbot-check4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let transport = CheckTransport {
+            hosts: Ok(json!({"hosts": []})),
+            agents_error_hosts: std::sync::Mutex::new(Vec::new()),
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let module = check_test_module(&dir, one_host_policy(), transport, false);
+        let report = module.check_service().await.unwrap();
+        assert_eq!(report["account"], json!("login_required"));
+        assert_eq!(check_exit_code(&report), 2);
+
+        // Session present but discovery errors: discovery_failed, exit 1.
+        let dir2 = std::env::temp_dir().join(format!("openbot-check5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        let transport = CheckTransport {
+            hosts: Err(OpenBotError::Unavailable("down".into())),
+            agents_error_hosts: std::sync::Mutex::new(Vec::new()),
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let module = check_test_module(&dir2, one_host_policy(), transport, true);
+        let report = module.check_service().await.unwrap();
+        assert_eq!(report["account"], json!("discovery_failed"));
+        assert_eq!(check_exit_code(&report), 1);
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&dir2).ok();
+    }
+
+    // ---- login (mock account API; no real credentials anywhere) ----
+
+    struct ScriptPrompt {
+        email: String,
+        code: String,
+    }
+
+    impl LoginPrompt for ScriptPrompt {
+        fn email(&mut self) -> Result<String, OpenBotError> {
+            Ok(self.email.clone())
+        }
+        fn code(&mut self) -> Result<String, OpenBotError> {
+            Ok(self.code.clone())
+        }
+    }
+
+    /// Minimal canned HTTP/1.1 account server on loopback: records
+    /// request bodies, answers by path. Returns (base, requests).
+    fn mock_account(
+        verify_body: Value,
+        start_status: u16,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut content_length = None;
+                // Read headers, then the body per Content-Length.
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if content_length.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        content_length = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .map(|len| (pos + 4, len));
+                    }
+                    if let Some((start, len)) = content_length
+                        && buf.len() >= start + len
+                    {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).to_string();
+                recorded.lock().unwrap().push(text.clone());
+                let (status, body) = if text.contains("/v1/auth/email/start") {
+                    (start_status, json!({"challengeId": "ch-1"}).to_string())
+                } else {
+                    (200, verify_body.to_string())
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (base, requests)
+    }
+
+    #[tokio::test]
+    async fn login_flow_writes_private_session_and_reuses_device() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("openbot-login-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base, requests) = mock_account(
+            json!({"sessionToken": "fixture-token", "user": {"id": "u1"}}),
+            200,
+        );
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let mut prompt = ScriptPrompt {
+            email: "operator@example.invalid".into(),
+            code: "123456".into(),
+        };
+        login(&http, &base, &dir, "session", &mut prompt)
+            .await
+            .unwrap();
+        let session_path = dir.join("session");
+        assert_eq!(
+            std::fs::read_to_string(&session_path).unwrap(),
+            "fixture-token\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&session_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let device_path = dir.join(DEVICE_FILE_NAME);
+        let device = std::fs::read_to_string(&device_path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&device_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        // The verify request carried the challenge, device id and
+        // facade device name; the code went to the API only.
+        {
+            let recorded = requests.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert!(recorded[0].contains("\"email\":\"operator@example.invalid\""));
+            assert!(recorded[1].contains("\"challengeId\":\"ch-1\""));
+            assert!(recorded[1].contains(&format!("\"deviceId\":\"{}\"", device.trim())));
+            assert!(recorded[1].contains("\"deviceName\":\"Xibo portfolio MCP\""));
+            assert!(recorded[1].contains("\"code\":\"123456\""));
+        }
+        // Second login reuses the same device id.
+        let mut prompt2 = ScriptPrompt {
+            email: "operator@example.invalid".into(),
+            code: "654321".into(),
+        };
+        login(&http, &base, &dir, "session", &mut prompt2)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&device_path).unwrap(),
+            device,
+            "device id must be stable across logins"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn login_refuses_when_session_not_issued() {
+        let dir = std::env::temp_dir().join(format!("openbot-login2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Token present but no user object: the facade's
+        // "Session was not issued" refusal, and no file is written.
+        let (base, _requests) = mock_account(json!({"sessionToken": "fixture-token"}), 200);
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let mut prompt = ScriptPrompt {
+            email: "operator@example.invalid".into(),
+            code: "123456".into(),
+        };
+        let err = login(&http, &base, &dir, "session", &mut prompt)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Session was not issued"), "{err}");
+        assert!(!dir.join("session").exists());
+        // HTTP failure on the challenge start: generic facade
+        // account message, still no session file.
+        let (base2, _r2) = mock_account(json!({}), 500);
+        let mut prompt2 = ScriptPrompt {
+            email: "operator@example.invalid".into(),
+            code: "123456".into(),
+        };
+        let err = login(&http, &base2, &dir, "session", &mut prompt2)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Check account access, private file permissions and policy format."),
+            "{err}"
+        );
+        assert!(!dir.join("session").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_private_file_discipline() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("openbot-priv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session");
+        write_private_file(&path, "value-one").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "value-one\n");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        write_private_file(&path, "value-two").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "value-two\n");
+        // No temp siblings left behind.
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["session".to_string()]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn session_token_empty_file_is_no_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("openbot-sess-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session");
+        std::fs::write(&path, "\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err = read_session_token(&dir, "session").unwrap_err();
+        assert!(err.to_string().contains("No OpenBot session"), "{err}");
+        let missing = read_session_token(&dir, "absent").unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .contains("Dedicated OpenBot sign-in required"),
+            "{missing}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn decode_result_and_refusals() {
         assert_eq!(
@@ -3151,7 +5187,13 @@ mod tests {
             store: Some(std::sync::Arc::new(
                 OpenBotStore::open(&dir.join("receipts.sqlite")).unwrap(),
             )),
-            event_status: std::sync::Mutex::new(std::collections::HashMap::new()),
+            event_status: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            peer_binary: None,
+            policy_path: None,
+            watch: WatchSupervisor::default(),
+            change_sink: None,
         };
         // list_agents: pinned query carries fingerprint + token.
         let result = module.list_agents("one").await.unwrap();
@@ -3311,7 +5353,13 @@ mod tests {
             store: Some(std::sync::Arc::new(
                 OpenBotStore::open(&dir.join("receipts.sqlite")).unwrap(),
             )),
-            event_status: std::sync::Mutex::new(std::collections::HashMap::new()),
+            event_status: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            peer_binary: None,
+            policy_path: None,
+            watch: WatchSupervisor::default(),
+            change_sink: None,
         };
         (module, scripted)
     }

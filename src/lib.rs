@@ -34,6 +34,44 @@ use config::Config;
 use db::Db;
 use opencode::OcClient;
 
+/// Adapter from the openbot module's channel-change sink to the
+/// knock module's generic MCP Events publisher (phase 4 wiring):
+/// durable changes recorded by the watch jobs are delivered to
+/// `openbot.channel_changed` subscriptions. Best-effort by design —
+/// delivery errors are logged, never propagated into the feed.
+#[cfg(all(feature = "knock", feature = "openbot"))]
+pub struct KnockChannelChangeSink {
+    pub knock: Arc<knock::KnockService>,
+}
+
+#[cfg(all(feature = "knock", feature = "openbot"))]
+impl openbot::ChannelChangeSink for KnockChannelChangeSink {
+    fn publish<'a>(
+        &'a self,
+        host_id: &'a str,
+        change: &'a Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let event_id = format!(
+                "evt_{}",
+                change.get("eventId").and_then(|v| v.as_i64()).unwrap_or(0)
+            );
+            if let Err(e) = self
+                .knock
+                .publish_event(
+                    knock::EVENT_OPENBOT_CHANNEL_CHANGED,
+                    host_id,
+                    &event_id,
+                    change,
+                )
+                .await
+            {
+                tracing::warn!("openbot.channel_changed publish failed: {e}");
+            }
+        })
+    }
+}
+
 pub struct AppState {
     pub config: Config,
     pub db: Arc<Db>,
@@ -99,6 +137,8 @@ impl AppState {
                 .openbot_policy_path
                 .as_deref()
                 .and_then(openbot::load_policy),
+            peer_binary: config.openbot_peer_binary.clone(),
+            policy_path: config.openbot_policy_path.clone(),
             store: config.openbot_state_dir.as_ref().and_then(|dir| {
                 match openbot::OpenBotStore::open(&dir.join("receipts.sqlite")) {
                     Ok(store) => Some(Arc::new(store)),
@@ -108,7 +148,23 @@ impl AppState {
                     }
                 }
             }),
-            event_status: std::sync::Mutex::new(std::collections::HashMap::new()),
+            event_status: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            watch: openbot::WatchSupervisor::default(),
+            change_sink: {
+                #[cfg(feature = "knock")]
+                {
+                    Some(std::sync::Arc::new(KnockChannelChangeSink {
+                        knock: knock.clone(),
+                    })
+                        as std::sync::Arc<dyn openbot::ChannelChangeSink>)
+                }
+                #[cfg(not(feature = "knock"))]
+                {
+                    None
+                }
+            },
         });
         let state = Arc::new(AppState {
             jwks: Arc::new(JwksCache::new(http.clone())),
