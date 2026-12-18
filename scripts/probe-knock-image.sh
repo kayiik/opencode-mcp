@@ -68,7 +68,8 @@ reg = json.load(open(f"{work}/register.json"))
 assert reg["result"]["structuredContent"]["label"] == "probe", reg
 events = json.load(open(f"{work}/events.json"))
 ev = events["result"]["events"]
-assert len(ev) == 1 and ev[0]["name"] == "knock.message", events
-assert ev[0]["inputSchema"]["properties"]["label"]["enum"] == ["probe"], events
+knock = [e for e in ev if e["name"] == "knock.message"]
+assert len(knock) == 1, events
+assert knock[0]["inputSchema"]["properties"]["label"]["enum"] == ["probe"], events
 print("knock probe OK: capabilities.events, knock tools, knock.message event")
 PY

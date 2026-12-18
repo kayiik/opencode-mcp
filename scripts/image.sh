@@ -4,8 +4,9 @@
 # Set IMAGE_FEATURES=<cargo features> to build a feature-enabled variant
 # (passed as the Dockerfile FEATURES build-arg). Unset (the default for
 # local builds) builds the plain opencode-only surface. The reviewed-main
-# publish job sets IMAGE_FEATURES=knock: main releases always ship knock
-# on (Abdul, option B, 2026-12-17).
+# publish job sets IMAGE_FEATURES=knock,openbot: main releases always
+# ship knock on (Abdul, option B, 2026-12-17) and, since the phase-5
+# dual-run came back clean, openbot on as well (Abdul, 2026-12-17).
 set -euo pipefail
 tag="${1:-opencode-mcp:check}"
 build_args=()
