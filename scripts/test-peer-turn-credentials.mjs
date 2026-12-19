@@ -279,3 +279,8 @@ if (failures > 0) {
   process.exit(1);
 }
 console.log('turn-credentials test: all checks passed');
+// After a live capture the native library keeps background threads (and
+// the stub-answered TURN retransmit timers) alive, which would hang a
+// CI step until the job timeout: exit explicitly.
+try { lib.cleanup(); } catch {}
+process.exit(0);
