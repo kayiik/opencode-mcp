@@ -18,3 +18,18 @@ case "$out" in
   *'"ready":true'*) echo "peer probe OK: bundle present, self-test ready" ;;
   *) echo "peer probe FAILED: unexpected peer output" >&2; exit 1 ;;
 esac
+
+# TURN credential regression (issue #14): the shipped polyfill must hand
+# colon-containing TURN usernames to the native layer byte-for-byte.
+# Runs the seam test plus a real stub-TURN capture inside the image
+# (loopback UDP works there), where REQUIRE_TURN_CAPTURE=1 makes a
+# missing capture a failure instead of a skip.
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+docker run --rm --network none \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --entrypoint /usr/local/bin/node \
+  -e OPENBOT_PEER_DIR=/opt/openbot-peer \
+  -e REQUIRE_TURN_CAPTURE=1 \
+  -v "$repo/scripts/test-peer-turn-credentials.mjs:/test-peer-turn-credentials.mjs:ro" \
+  "$tag" /test-peer-turn-credentials.mjs
+echo "peer probe OK: TURN credentials survive the peer ICE path"

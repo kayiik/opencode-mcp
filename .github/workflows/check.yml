@@ -9,6 +9,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'Dockerfile'
+      - 'peer/**'
       - 'scripts/**'
       - '.github/workflows/check.yml'
       - '.github/workflows/publish.yml'
@@ -32,5 +33,7 @@ jobs:
           cargo test --locked
           cargo clippy --locked --all-targets --all-features -- -D warnings
           cargo test --locked --all-features
+      - name: Peer TURN credential regression (issue #14)
+        run: node scripts/test-peer-turn-credentials.mjs
       - name: Build and probe the container image (no publish)
         run: bash scripts/image.sh opencode-mcp:check
