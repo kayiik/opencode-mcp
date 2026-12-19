@@ -46,6 +46,18 @@
 //! reporting, the operator `login` flow, session establishment via
 //! credential_ref only). Remaining before cutover: the phase-5
 //! dual-run diff against the live facade (issue #14).
+//!
+//! Watch resilience (issue #14, round 3): production watches flap —
+//! established peer connections drop (`remote_failed`) and reconnect
+//! attempts fail (`connect_failed`) while a standalone one-shot peer
+//! connects in ~1s. Dispatch therefore no longer burns the whole
+//! call budget in the watch readiness wait: a host-dependent call
+//! whose watch peer is not ready after a short grace falls back to
+//! a one-shot peer call inside the same budget (the framed command
+//! was never written, so receipts/dedup semantics are untouched),
+//! and the watch reconnect backoff resets on every successful
+//! connect with a lower cap, so a dropped watch recovers in
+//! seconds instead of minutes.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -1516,9 +1528,16 @@ impl OpenBotStore {
 // probe and the status map mirror the facade; see WatchConfig for
 // the facade's numbers.
 
-/// Watch timings. Defaults are the facade's: 110s line-read
-/// timeout, 45s framed-call timeout, roster probe every ≥30s,
-/// reconnect backoff 5s doubling to a 120s cap.
+/// Watch timings. Mostly the facade's: 110s line-read timeout,
+/// 45s framed-call timeout, roster probe every ≥30s, reconnect
+/// backoff 5s doubling from there. Two deliberate deviations
+/// (round 3, issue #14): the backoff cap is 30s, not the facade's
+/// 120s — production watches flap, and a dropped watch should
+/// recover in seconds; callers are covered by the one-shot
+/// fallback meanwhile, so a long watch backoff buys nothing. And
+/// `ready_grace` has no facade counterpart: it bounds how long a
+/// dispatch waits for the watch peer to become ready before
+/// falling back to a one-shot peer call.
 #[derive(Debug, Clone)]
 pub struct WatchConfig {
     pub read_timeout: Duration,
@@ -1526,6 +1545,9 @@ pub struct WatchConfig {
     pub probe_interval: Duration,
     pub backoff_initial: Duration,
     pub backoff_max: Duration,
+    /// Dispatch grace: how long a host-dependent call waits for
+    /// the watch peer's readiness before the one-shot fallback.
+    pub ready_grace: Duration,
 }
 
 impl Default for WatchConfig {
@@ -1535,7 +1557,8 @@ impl Default for WatchConfig {
             call_timeout: Duration::from_secs(45),
             probe_interval: Duration::from_secs(30),
             backoff_initial: Duration::from_secs(5),
-            backoff_max: Duration::from_secs(120),
+            backoff_max: Duration::from_secs(30),
+            ready_grace: Duration::from_secs(3),
         }
     }
 }
@@ -1773,6 +1796,57 @@ impl WatchSupervisor {
         }
     }
 
+    /// Whether the host's watch peer is ready right now (its first
+    /// snapshot has been recorded). False when not running or the
+    /// host has no watch job.
+    pub fn is_ready(&self, host: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .as_ref()
+            .and_then(|running| running.hosts.get(host))
+            .is_some_and(|state| *state.ready.borrow())
+    }
+
+    /// Wait up to `timeout` for the host's watch peer to become
+    /// ready; true if it is ready by then. Returns promptly false
+    /// when not running or the host has no watch job — the caller
+    /// (module dispatch) then falls back to a one-shot peer call
+    /// instead of burning the whole call budget in the framed
+    /// call's readiness wait (round 3, issue #14).
+    pub async fn wait_ready(&self, host: &str, timeout: Duration) -> bool {
+        let state = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .as_ref()
+                .and_then(|running| running.hosts.get(host).cloned())
+        };
+        let Some(state) = state else {
+            return false;
+        };
+        if *state.ready.borrow() {
+            return true;
+        }
+        let mut ready_rx = state.ready.subscribe();
+        matches!(
+            tokio::time::timeout(timeout, ready_rx.wait_for(|ready| *ready)).await,
+            Ok(Ok(_))
+        )
+    }
+
+    /// The running jobs' (ready_grace, call_timeout); the defaults
+    /// when not running. Module dispatch bounds its readiness
+    /// grace and its one-shot fallback by these.
+    pub fn timings(&self) -> (Duration, Duration) {
+        let inner = self.inner.lock().unwrap();
+        match inner.as_ref() {
+            Some(running) => (running.config.ready_grace, running.config.call_timeout),
+            None => {
+                let config = WatchConfig::default();
+                (config.ready_grace, config.call_timeout)
+            }
+        }
+    }
+
     /// ChannelEvents.call + Bridge.dispatch's decode: validate the
     /// peer context (pin match, no token key), wait for readiness,
     /// write one framed call, and resolve the matching replyTo —
@@ -1985,10 +2059,36 @@ pub async fn login(
     Ok(())
 }
 
+/// One backoff step after a watch stream ends: returns
+/// (delay to sleep before the next attempt, level carried into
+/// the next failure). A stream that connected — it recorded at
+/// least one snapshot — resets both to the initial delay, so a
+/// flapping host retries promptly; consecutive failures double
+/// the level toward the cap. Pure, so the sequence is pinned by
+/// unit tests (round 3, issue #14: the pre-fix loop decided the
+/// reset from the status map and doubled unconditionally after
+/// every sleep, so a host that connected and dropped still
+/// climbed toward the 120s cap).
+fn backoff_step(
+    level: Duration,
+    was_connected: bool,
+    config: &WatchConfig,
+) -> (Duration, Duration) {
+    if was_connected {
+        (config.backoff_initial, config.backoff_initial)
+    } else {
+        (
+            level,
+            std::cmp::min(config.backoff_max, level.saturating_mul(2)),
+        )
+    }
+}
+
 /// One host's reconnect loop (channel_events `_loop`): connecting →
-/// connected (set by record) → retrying with doubling backoff; the
-/// delay resets to the initial value whenever the previous state
-/// was connected.
+/// connected (set by record) → retrying with backoff; the delay
+/// resets to the initial value whenever the stream connected, and
+/// the chosen delay is logged every cycle (a silent backoff is
+/// what made the flapping production watch look simply dead).
 async fn watch_host_loop(deps: WatchDeps, state: std::sync::Arc<WatchHostState>, host: String) {
     let config = deps.config.clone();
     set_watch_status(&deps.status, &host, json!({"state": "connecting"}));
@@ -1999,10 +2099,11 @@ async fn watch_host_loop(deps: WatchDeps, state: std::sync::Arc<WatchHostState>,
             break;
         }
         let was_connected = watch_run_stream(&deps, &state, &host).await;
-        let _ = was_connected;
         if *shutdown.borrow() {
             break;
         }
+        let (sleep_for, next_delay) = backoff_step(delay, was_connected, &config);
+        delay = next_delay;
         let prev = deps
             .status
             .lock()
@@ -2010,18 +2111,18 @@ async fn watch_host_loop(deps: WatchDeps, state: std::sync::Arc<WatchHostState>,
             .get(&host)
             .cloned()
             .unwrap_or_else(|| json!({"state": "connecting"}));
-        if prev.get("state").and_then(|v| v.as_str()) == Some("connected") {
-            delay = config.backoff_initial;
-        }
         let mut next = prev.as_object().cloned().unwrap_or_default();
         next.insert("state".into(), json!("retrying"));
-        next.insert("retrySeconds".into(), json!(delay.as_secs()));
+        next.insert("retrySeconds".into(), json!(sleep_for.as_secs()));
         set_watch_status(&deps.status, &host, Value::Object(next));
+        tracing::info!(
+            "openbot watch for host {host} reconnecting in {sleep_for:?} \
+             (previous stream connected={was_connected})"
+        );
         tokio::select! {
-            _ = tokio::time::sleep(delay) => {},
+            _ = tokio::time::sleep(sleep_for) => {},
             _ = shutdown.changed() => break,
         }
-        delay = std::cmp::min(config.backoff_max, delay * 2);
     }
 }
 
@@ -2369,8 +2470,9 @@ impl OpenBotModule {
             "note": "Phases 1-4 (issue #14): policy engine, core read tools, \
                      send receipts/dedup, the channel-events feed, all \
                      grant-gated operations tools, the persistent peer watch \
-                     jobs (dispatch routes through them when running) and the \
-                     account session surface (check_service, operator login) \
+                     jobs (dispatch routes through them when ready, with a \
+                     one-shot peer fallback when a watch peer is down) and \
+                     the account session surface (check_service, operator login) \
                      ported; channel changes also publish as the \
                      openbot.channel_changed MCP Events type. Operations tools \
                      are listed only when a pinned host's policy makes them \
@@ -2642,6 +2744,55 @@ impl OpenBotModule {
             .await
     }
 
+    /// bridge.dispatch, resilient (round 3, issue #14): route one
+    /// prepared host call. When the watch jobs are running and the
+    /// host's peer is ready, the framed call carries no token — the
+    /// watch process already holds the session. When the watch
+    /// peer is NOT ready after a short grace, fall back to the
+    /// one-shot transport with the token attached, bounded by the
+    /// remainder of the framed call's budget: production watches
+    /// flap (peer connections drop and reconnects fail for tens of
+    /// seconds at a time) while a standalone peer connects in ~1s,
+    /// so waiting out the budget in the readiness wait — the
+    /// facade's behaviour, ported faithfully in phase 4 — turned
+    /// every flap into a 45s timeout. The fallback is invisible in
+    /// result shape, and it can only trigger before any framed
+    /// command is written (readiness precedes the write in
+    /// `watch_framed_call`), so a receipted send is never executed
+    /// twice by construction. When no watch jobs are running, the
+    /// one-shot transport is called directly, as the facade does
+    /// then.
+    async fn dispatch(
+        &self,
+        host_id: Option<&str>,
+        query: &Value,
+        token: &str,
+    ) -> Result<Value, OpenBotError> {
+        if self.watch.is_running() {
+            let host = host_id.unwrap_or_default();
+            let (grace, budget) = self.watch.timings();
+            let started = tokio::time::Instant::now();
+            if self.watch.wait_ready(host, grace).await {
+                return self.watch.call(host, query).await;
+            }
+            let remaining = budget.saturating_sub(started.elapsed());
+            tracing::warn!(
+                "openbot dispatch for host {host}: watch peer not ready after \
+                 {grace:?} grace; falling back to one-shot peer"
+            );
+            let mut query = query.clone();
+            query["token"] = json!(token);
+            let transport = self.transport()?;
+            return match tokio::time::timeout(remaining, transport.call(query)).await {
+                Ok(result) => result,
+                Err(_) => Err(OpenBotError::Unavailable("peer call timed out".into())),
+            };
+        }
+        let mut query = query.clone();
+        query["token"] = json!(token);
+        self.transport()?.call(query).await
+    }
+
     /// bridge.Bridge.run for one core op: policy gate first (no I/O on a
     /// refusal), then dispatch. The facade routes calls through its
     /// persistent channel-events peer jobs when they are running
@@ -2666,13 +2817,9 @@ impl OpenBotModule {
                 "openbot policy not configured (OPENCODE_MCP_OPENBOT_POLICY_PATH)".into(),
             )
         })?;
-        let mut query = prepare_query(policy, op, host_id, args)?;
+        let query = prepare_query(policy, op, host_id, args)?;
         let token = self.session_token()?;
-        if self.watch.is_running() {
-            return self.watch.call(host_id.unwrap_or_default(), &query).await;
-        }
-        query["token"] = json!(token);
-        self.transport()?.call(query).await
+        self.dispatch(host_id, &query, &token).await
     }
 
     /// bridge.Bridge.run for a receipted op (core sends now;
@@ -2691,7 +2838,7 @@ impl OpenBotModule {
                 "openbot policy not configured (OPENCODE_MCP_OPENBOT_POLICY_PATH)".into(),
             )
         })?;
-        let mut query = prepare_query(policy, op, host_id, args)?;
+        let query = prepare_query(policy, op, host_id, args)?;
         let key = query
             .get("clientMessageId")
             .and_then(|v| v.as_str())
@@ -2727,15 +2874,14 @@ impl OpenBotModule {
                 return Err(uncertain());
             }
         }
-        // Dispatch (bridge.dispatch): through the watch peer when
-        // jobs are running (no token in the framed command), else
-        // the one-shot transport with the token attached.
-        let dispatched = if self.watch.is_running() {
-            self.watch.call(host_id.unwrap_or_default(), &query).await
-        } else {
-            query["token"] = json!(token);
-            self.transport()?.call(query.clone()).await
-        };
+        // Dispatch (bridge.dispatch, via the resilient helper):
+        // through the watch peer when it is ready (no token in the
+        // framed command), else the one-shot transport with the
+        // token attached. The reservation above was committed
+        // before any of this I/O, and the fallback only engages
+        // before a framed command could be written, so the send
+        // still executes at most once.
+        let dispatched = self.dispatch(host_id, &query, &token).await;
         let result = match dispatched {
             Ok(result) => result,
             // A peer preflight refusal is safe to surface as-is; the
@@ -4013,7 +4159,47 @@ mod tests {
             probe_interval: Duration::from_millis(50),
             backoff_initial: Duration::from_millis(20),
             backoff_max: Duration::from_millis(40),
+            ready_grace: Duration::from_millis(50),
         }
+    }
+
+    /// The backoff sequence, pinned (round 3): consecutive
+    /// failures double toward the cap; any stream that connected
+    /// resets the next sleep AND the carried level to the initial
+    /// delay, no matter how high the level had climbed.
+    #[test]
+    fn backoff_step_doubles_to_cap_and_resets_on_connect() {
+        let config = WatchConfig {
+            backoff_initial: Duration::from_secs(5),
+            backoff_max: Duration::from_secs(30),
+            ..WatchConfig::default()
+        };
+        // Failures: sleep the current level, carry double (capped).
+        assert_eq!(
+            backoff_step(Duration::from_secs(5), false, &config),
+            (Duration::from_secs(5), Duration::from_secs(10))
+        );
+        assert_eq!(
+            backoff_step(Duration::from_secs(10), false, &config),
+            (Duration::from_secs(10), Duration::from_secs(20))
+        );
+        assert_eq!(
+            backoff_step(Duration::from_secs(20), false, &config),
+            (Duration::from_secs(20), Duration::from_secs(30))
+        );
+        assert_eq!(
+            backoff_step(Duration::from_secs(30), false, &config),
+            (Duration::from_secs(30), Duration::from_secs(30))
+        );
+        // A connected stream resets from any level.
+        assert_eq!(
+            backoff_step(Duration::from_secs(30), true, &config),
+            (Duration::from_secs(5), Duration::from_secs(5))
+        );
+        assert_eq!(
+            backoff_step(Duration::from_secs(5), true, &config),
+            (Duration::from_secs(5), Duration::from_secs(5))
+        );
     }
 
     /// Counting one-shot transport: watch tests assert it is never
@@ -4039,20 +4225,65 @@ mod tests {
         }
     }
 
+    /// One-shot stub that succeeds: records every query and
+    /// answers like a healthy standalone peer (round 3 fallback
+    /// tests). `agents` returns a marker agent; `channel_send`
+    /// echoes the acceptance shape run_receipted validates.
+    struct FallbackTransport {
+        calls: std::sync::Mutex<Vec<Value>>,
+    }
+
+    impl HostTransport for FallbackTransport {
+        fn call<'a>(
+            &'a self,
+            query: Value,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Value, OpenBotError>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                let result = match query.get("op").and_then(|v| v.as_str()) {
+                    Some("agents") => json!({"agents": [{"id": "oneshot", "name": "OneShot"}]}),
+                    Some("channel_send") => json!({
+                        "accepted": true,
+                        "channelId": query.get("channelId").cloned().unwrap_or(Value::Null),
+                        "clientMessageId":
+                            query.get("clientMessageId").cloned().unwrap_or(Value::Null),
+                    }),
+                    _ => json!({}),
+                };
+                self.calls.lock().unwrap().push(query);
+                Ok(result)
+            })
+        }
+    }
+
     fn watch_test_module(
         dir: &std::path::Path,
         policy: Policy,
     ) -> (OpenBotModule, std::sync::Arc<CountingTransport>) {
+        let counting = std::sync::Arc::new(CountingTransport {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let module = watch_test_module_with(
+            dir,
+            policy,
+            counting.clone() as std::sync::Arc<dyn HostTransport>,
+        );
+        (module, counting)
+    }
+
+    fn watch_test_module_with(
+        dir: &std::path::Path,
+        policy: Policy,
+        transport: std::sync::Arc<dyn HostTransport>,
+    ) -> OpenBotModule {
         use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(dir).unwrap();
         let session = dir.join("session");
         std::fs::write(&session, "fixture-session").unwrap();
         std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let counting = std::sync::Arc::new(CountingTransport {
-            calls: std::sync::Mutex::new(Vec::new()),
-        });
-        let module = OpenBotModule {
-            transport: Some(counting.clone() as std::sync::Arc<dyn HostTransport>),
+        OpenBotModule {
+            transport: Some(transport),
             session_credential_ref: Some("session".into()),
             secrets_dir: Some(dir.to_path_buf()),
             policy: Some(policy),
@@ -4066,8 +4297,7 @@ mod tests {
             policy_path: None,
             watch: WatchSupervisor::default(),
             change_sink: None,
-        };
-        (module, counting)
+        }
     }
 
     async fn wait_until(mut check: impl FnMut() -> bool, what: &str) {
@@ -4375,6 +4605,20 @@ mod tests {
             assert_eq!(lines[0]["fingerprint"], json!("d".repeat(64)));
         }
 
+        // Wait for the watch to become ready (round 3: dispatch
+        // only waits a short grace for readiness before falling
+        // back, so calling earlier would race the first snapshot).
+        wait_until(
+            || {
+                module
+                    .read_channel_events(0, 10)
+                    .map(|e| e["hosts"][0]["state"] == json!("connected"))
+                    .unwrap_or(false)
+            },
+            "watch ready",
+        )
+        .await;
+
         // Dispatch routes through the watch: reads succeed while
         // the one-shot transport is never touched.
         let agents = module.list_agents("one").await.unwrap();
@@ -4429,50 +4673,90 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Regression for the production cutover failure (issue #14):
-    /// the watch peer process connects but never delivers a first
-    /// snapshot — in production because the peer's WebRTC connection
-    /// could not be established from the container's bridge network,
-    /// so readiness was never set. A host-dependent call must then
-    /// fail with the distinct not-ready error inside the call budget
-    /// (not a generic timeout after the full budget), must not fall
-    /// back to the one-shot transport, and the host status must show
-    /// the watch is not connected.
+    /// Regression for the production cutover failure (issue #14),
+    /// updated for round 3: the watch peer process connects but
+    /// never delivers a first snapshot, so readiness is never set.
+    /// Rounds 1-2 required the call to fail with the distinct
+    /// not-ready error; production then showed real watches flap
+    /// for tens of seconds while a standalone peer connects in
+    /// ~1s, so the contract now is: after a short readiness grace
+    /// the call falls back to the one-shot transport and succeeds
+    /// inside the same call budget — for plain reads AND for
+    /// receipted sends, whose reservation/dedup semantics are
+    /// unchanged (a replay with the same UUID returns the stored
+    /// receipt without executing again). The framed path itself
+    /// still fails not-ready when used directly (see
+    /// watch_framed_call's own test above), and the host status
+    /// still shows the watch is not connected.
     #[tokio::test]
-    async fn watch_silent_peer_call_fails_not_ready() {
+    async fn watch_silent_peer_call_falls_back_to_one_shot() {
         let dir = std::env::temp_dir().join(format!("openbot-watch5-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (module, counting) = watch_test_module(&dir, one_host_policy());
+        let fallback = std::sync::Arc::new(FallbackTransport {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let module = watch_test_module_with(
+            &dir,
+            one_host_policy(),
+            fallback.clone() as std::sync::Arc<dyn HostTransport>,
+        );
         let (connector, peers, _watch_lines) = duplex_connector();
-        let mut config = fast_watch_config();
-        config.call_timeout = Duration::from_millis(300);
         module.start_watch_with(
             connector,
             std::sync::Arc::new(|| Ok("fixture-session".to_string())),
-            config,
+            fast_watch_config(),
         );
         assert!(module.watch.is_running());
         // The peer connects (a stream exists) but stays silent: no
         // snapshot ever arrives, readiness is never set.
         wait_until(|| !peers.lock().unwrap().is_empty(), "watch connection").await;
+
+        // Read: succeeds via the one-shot fallback, fast — the
+        // framed path would have burned the whole 3s call budget
+        // in the readiness wait and failed not-ready.
         let started = std::time::Instant::now();
-        let err = module
+        let agents = module
             .run_core("agents", Some("one"), json!({}))
             .await
-            .unwrap_err();
+            .unwrap();
+        assert_eq!(agents["agents"][0]["id"], json!("oneshot"));
         assert!(
-            err.to_string().contains("not ready"),
-            "expected the distinct not-ready error, got: {err}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "call must fail inside its budget, took {:?}",
+            started.elapsed() < Duration::from_secs(2),
+            "fallback must land well inside the call budget, took {:?}",
             started.elapsed()
         );
-        assert!(
-            counting.calls.lock().unwrap().is_empty(),
-            "no one-shot fallback while watch jobs run"
+        {
+            let calls = fallback.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            // The one-shot query carries the session token and the
+            // pinned context, exactly like the no-watch path.
+            assert_eq!(calls[0]["op"], json!("agents"));
+            assert_eq!(calls[0]["token"], json!("fixture-session"));
+            assert_eq!(calls[0]["fingerprint"], json!("d".repeat(64)));
+        }
+
+        // Receipted send: also falls back, executes exactly once,
+        // and the receipt is stored — a replay with the same UUID
+        // returns it without touching the transport again.
+        let uuid = "123e4567-e89b-42d3-a456-426614174005";
+        let receipt = module
+            .send_channel_message("one", "room", uuid, "hello", None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(receipt["accepted"], json!(true));
+        assert_eq!(fallback.calls.lock().unwrap().len(), 2);
+        let replay = module
+            .send_channel_message("one", "room", uuid, "hello", None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(replay, receipt);
+        assert_eq!(
+            fallback.calls.lock().unwrap().len(),
+            2,
+            "receipt replay must not re-execute the send"
         );
+
+        // The watch itself is still honestly reported as down.
         let hosts = module.read_channel_events(0, 1).unwrap();
         let status = &hosts["hosts"][0];
         assert_ne!(status["state"], json!("connected"), "{status}");
@@ -4536,9 +4820,11 @@ mod tests {
         )
         .await;
         // The terminal line ends the stream: the supervisor moves
-        // the host to retrying and readiness clears, so a call
-        // fails with the distinct not-ready error — not a snapshot
-        // validation error, not a hang.
+        // the host to retrying and readiness clears. A call then
+        // engages the round-3 one-shot fallback (the counting
+        // transport records it and surfaces its own error) — not a
+        // snapshot validation error, not a hang, and no longer the
+        // bare not-ready failure of rounds 1-2.
         wait_until(
             || {
                 module
@@ -4550,10 +4836,14 @@ mod tests {
         )
         .await;
         let err = module.list_agents("one").await.unwrap_err();
-        assert!(err.to_string().contains("not ready"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("one-shot transport must not be used"),
+            "expected the fallback transport's error, got: {err}"
+        );
+        assert_eq!(counting.calls.lock().unwrap().len(), 1);
         let events = module.read_channel_events(0, 10).unwrap();
         assert_eq!(events["events"], json!([]));
-        assert!(counting.calls.lock().unwrap().is_empty());
         module.stop_watch().await;
         driver.abort();
         std::fs::remove_dir_all(&dir).ok();
@@ -4772,6 +5062,20 @@ for await(const line of lines) {
             std::sync::Arc::new(|| Ok("fixture-session".to_string())),
             fast_watch_config(),
         );
+
+        // Wait for the watch to become ready (round 3: dispatch
+        // only waits a short grace for readiness before falling
+        // back, and a Node process spawn exceeds that grace).
+        wait_until(
+            || {
+                module
+                    .read_channel_events(0, 10)
+                    .map(|e| e["hosts"][0]["state"] == json!("connected"))
+                    .unwrap_or(false)
+            },
+            "watch ready",
+        )
+        .await;
 
         // One peer handles health and tools; stray replies ignored.
         let agents = module.list_agents("one").await.unwrap();

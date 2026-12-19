@@ -10,8 +10,9 @@ tag="${1:?usage: probe-openbot-image.sh <image-tag>}"
 work="$(mktemp -d)"
 name="opencode-mcp-openbot-probe-$$"
 name2="opencode-mcp-openbot-probe2-$$"
+name3="opencode-mcp-openbot-probe3-$$"
 cleanup() {
-  docker rm -f "$name" "$name2" >/dev/null 2>&1 || true
+  docker rm -f "$name" "$name2" "$name3" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -229,3 +230,83 @@ if docker logs "$name2" 2>&1 | grep -q "Invalid snapshot"; then
   exit 1
 fi
 echo "openbot probe OK: terminal peer line logged as peer exit, never as a snapshot rejection"
+
+# Phase 3: the one-shot fallback (round 3). Production watches
+# flap — the peer connects, drops (remote_failed), and reconnects
+# fail (connect_failed) for tens of seconds — while a standalone
+# peer connects in ~1s. This mock peer accepts the watch request
+# and then never emits a snapshot, so the watch never becomes
+# ready; the same binary answers one-shot invocations (any non-
+# watch first line) with a fixture agent. list_agents must return
+# that agent via the fallback, promptly — before this fix the
+# call burned the whole 45s budget in the readiness wait and
+# failed "not ready".
+cat >"$work/mock-peer-silent-watch.mjs" <<'MOCK'
+import { createInterface } from 'node:readline';
+const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })[Symbol.asyncIterator]();
+const first = (await lines.next()).value;
+const query = JSON.parse(first);
+if (query.op === 'watch') {
+  // Hold the process open, emit nothing: readiness never comes.
+  setInterval(() => {}, 1000);
+} else {
+  const result = query.op === 'agents'
+    ? { agents: [{ id: 'a2', name: 'Fallback Agent' }] }
+    : {};
+  process.stdout.write(JSON.stringify({ result }) + '\n');
+}
+MOCK
+
+docker run -d --name "$name3" --read-only \
+  --user "$(id -u):$(id -g)" \
+  --tmpfs /tmp:size=16m --cap-drop ALL --security-opt no-new-privileges \
+  -p 127.0.0.1:18768:18765 \
+  -v "$work/secrets:/secrets:ro" \
+  -v "$work/mock-peer-silent-watch.mjs:/mock-peer.mjs:ro" \
+  -e OPENCODE_MCP_BASE_URL=http://127.0.0.1:18768 \
+  -e OPENCODE_MCP_ALLOWED_HOSTS=127.0.0.1 \
+  -e OPENCODE_MCP_DATA_DIR=/tmp/data \
+  -e OPENCODE_MCP_SECRETS_DIR=/secrets \
+  -e OPENCODE_MCP_OPENBOT_POLICY_PATH=/secrets/policy.json \
+  -e OPENCODE_MCP_OPENBOT_SESSION_CREDENTIAL_REF=session \
+  -e OPENCODE_MCP_OPENBOT_STATE_DIR=/tmp/data/openbot \
+  -e OPENCODE_MCP_OPENBOT_PEER_BINARY=/mock-peer.mjs \
+  "$tag" >/dev/null
+
+for _ in $(seq 1 30); do
+  if docker exec "$name3" /usr/local/bin/opencode-mcp healthcheck; then
+    break
+  fi
+  sleep 1
+done
+docker exec "$name3" /usr/local/bin/opencode-mcp healthcheck
+
+started="$(date +%s)"
+curl -fsS --max-time 90 -X POST http://127.0.0.1:18768/mcp \
+  -H 'content-type: application/json' \
+  -H 'accept: application/json, text/event-stream' \
+  -H "authorization: Bearer $key" \
+  -d '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"openbot.list_agents","arguments":{"host_id":"probehost"}}}' \
+  >"$work/fallback.json"
+elapsed="$(( $(date +%s) - started ))"
+python3 - "$work" <<'PY'
+import json, sys
+work = sys.argv[1]
+resp = json.load(open(f"{work}/fallback.json"))
+text = json.dumps(resp)
+assert "Fallback Agent" in text, resp
+assert "not ready" not in text and "timed out" not in text, resp
+print("openbot probe OK: list_agents answered by the one-shot fallback")
+PY
+# The pre-fix behaviour burned the full 45s call budget before
+# failing; grace (3s) + a one-shot spawn must land far inside it.
+if [ "$elapsed" -ge 40 ]; then
+  echo "openbot probe FAILED: fallback call took ${elapsed}s (watch-down calls must not burn the call budget)" >&2
+  exit 1
+fi
+if ! docker logs "$name3" 2>&1 | grep -q "falling back to one-shot peer"; then
+  echo "openbot probe FAILED: fallback not logged as taken" >&2
+  docker logs "$name3" 2>&1 | tail -20 >&2
+  exit 1
+fi
+echo "openbot probe OK: fallback engaged in ${elapsed}s and logged"
